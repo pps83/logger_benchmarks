@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Copy backtest-engine's logger, its tests and log_stress into bte/, unchanged, from a backtest-engine checkout."""
+"""Copy backtest-engine's logger and its tests into bte/, unchanged, from a backtest-engine checkout."""
 
 from __future__ import annotations
 
@@ -36,7 +36,6 @@ FILES = [
     "src/test/LogCallSites.cpp",
     "src/test/LogCrashTest.cpp",
     "src/test/LogEarlyInit.cpp",
-    "src/test/LogStress.cpp",
     "src/test/LogTest.cpp",
     "src/test/TestFile.h",
 ]

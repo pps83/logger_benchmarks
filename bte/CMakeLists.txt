@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.28)
 project(bte_logger CXX)
 
-# backtest-engine's logger as tools/sync_bte.py copies it, with its tests and log_stress, on its own
+# backtest-engine's logger as tools/sync_bte.py copies it, with its tests, on its own; log_stress lives here
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -68,7 +68,7 @@ if (NOT CMAKE_BUILD_TYPE STREQUAL "Debug" AND NOT CMAKE_CXX_FLAGS MATCHES "sanit
     endif()
 endif()
 
-add_executable(log_stress src/test/LogStress.cpp src/random.cpp)
+add_executable(log_stress log_stress.cpp src/random.cpp)
 target_include_directories(log_stress PRIVATE src/test)
 target_link_libraries(log_stress PRIVATE btelog)
 
