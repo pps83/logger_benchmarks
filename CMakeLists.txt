@@ -27,6 +27,8 @@ if (MSVC)
         set(CMAKE_CXX_FLAGS "/EHsc" CACHE STRING "" FORCE)
     endif ()
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
+    # spdlog's bundled fmt requires it
+    add_compile_options(/utf-8)
 elseif (LB_X86)
     set(CMAKE_CXX_FLAGS "-m64 -march=x86-64-v3" CACHE STRING "" FORCE)
 endif ()
