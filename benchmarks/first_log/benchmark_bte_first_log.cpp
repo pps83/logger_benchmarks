@@ -1,5 +1,5 @@
 #include "first_log_bench.h"
-#include "log.h"
+#include "logfmt.h"
 
 static void log_first(int thread, int line)
 {

@@ -4,6 +4,65 @@ Performance benchmarks for various C++ logging libraries.
 
 All repo helper scripts live under `tools/`.
 
+## Results: Windows, MSVC
+
+Measured 2026-11-30 on a Windows 11 laptop with 8 logical processors, MSVC 14.52, Release. bte is backtest-engine's
+LOG (`bte/`), "Quill fork" is the Quill it is built on (`third_party/quill_bte`, pps83/quill c2ae840f), Quill is
+upstream. Each row is the median of 3 runs, the loggers run in turns. Iyengar NanoLog and BqLog do not build with
+MSVC here; PlatformLab NanoLog, Reckless and XTR are built only on Linux; Boost.Log was not built (`LB_BOOST_LOG`).
+
+Caller thread latency in nanoseconds (`benchmarks/call_site_latency`), two ints and a double:
+
+| Logger | Threads | 50th | 75th | 90th | 95th | 99th | 99.9th |
+|--------|---------|------|------|------|------|------|--------|
+| bte | 1 | 9 | 9 | 10 | 11 | 29 | 351 |
+| Quill fork, unbounded | 1 | 9 | 9 | 10 | 13 | 62 | 203 |
+| Quill, unbounded | 1 | 9 | 10 | 12 | 15 | 68 | 187 |
+| Quill, bounded | 1 | 9 | 10 | 11 | 14 | 81 | 348 |
+| fmtlog | 1 | 11 | 12 | 15 | 22 | 97 | 515 |
+| MS BinLog | 1 | 22 | 24 | 30 | 35 | 94 | 552 |
+| spdlog | 1 | 510 | 565 | 656 | 747 | 1010 | 1677 |
+| g3log | 1 | 2330 | 2390 | 2464 | 2611 | 3768 | 8386 |
+| bte | 4 | 19 | 20 | 23 | 26 | 63 | 616 |
+| Quill fork, unbounded | 4 | 16 | 17 | 21 | 25 | 67 | 624 |
+| Quill, unbounded | 4 | 19 | 20 | 23 | 28 | 68 | 599 |
+| Quill, bounded | 4 | 18 | 19 | 21 | 26 | 65 | 647 |
+| fmtlog | 4 | 24 | 27 | 29 | 34 | 77 | 654 |
+| MS BinLog | 4 | 39 | 45 | 52 | 75 | 238 | 1228 |
+| spdlog | 4 | 852 | 893 | 1055 | 1358 | 2884 | 5513 |
+| g3log | 4 | 3649 | 3980 | 4398 | 4769 | 7513 | 27381 |
+
+Two ints and a large string:
+
+| Logger | Threads | 50th | 75th | 90th | 95th | 99th | 99.9th |
+|--------|---------|------|------|------|------|------|--------|
+| bte | 1 | 14 | 15 | 18 | 24 | 42 | 571 |
+| Quill fork, unbounded | 1 | 13 | 14 | 15 | 18 | 34 | 326 |
+| Quill, unbounded | 1 | 12 | 14 | 15 | 19 | 37 | 422 |
+| Quill, bounded | 1 | 13 | 14 | 17 | 23 | 41 | 608 |
+| fmtlog | 1 | 14 | 16 | 21 | 27 | 43 | 639 |
+| MS BinLog | 1 | 28 | 36 | 42 | 48 | 161 | 684 |
+| spdlog | 1 | 503 | 583 | 696 | 800 | 1016 | 1577 |
+| g3log | 1 | 1886 | 1936 | 2002 | 2076 | 2795 | 4704 |
+| bte | 4 | 28 | 31 | 34 | 40 | 76 | 646 |
+| Quill fork, unbounded | 4 | 24 | 27 | 29 | 34 | 62 | 583 |
+| Quill, unbounded | 4 | 26 | 27 | 32 | 37 | 60 | 525 |
+| Quill, bounded | 4 | 26 | 28 | 32 | 37 | 56 | 553 |
+| fmtlog | 4 | 30 | 32 | 35 | 39 | 60 | 579 |
+| MS BinLog | 4 | 46 | 51 | 59 | 77 | 134 | 1217 |
+| spdlog | 4 | 809 | 842 | 960 | 1191 | 2633 | 5107 |
+| g3log | 4 | 2834 | 3084 | 3393 | 3679 | 5932 | 24861 |
+
+A thread's first log call in microseconds (`benchmarks/first_log`, 50 processes for each row; the median over all
+threads):
+
+| Logger | 1 thread | 4 threads | 16 threads | A later thread's first log |
+|--------|----------|-----------|------------|----------------------------|
+| bte | 38.9 | 21.2 | 80.5 | 2.3 |
+| Quill fork | 569.8 | 684.6 | 978.8 | 16.5 |
+| Quill | 1894.7 | 2002.5 | 2443.3 | 103.5 |
+| fmtlog | 320.2 | 425.5 | 740.7 | 147.3 |
+
 ## Quick Start
 
 Restore the pinned dependencies:
