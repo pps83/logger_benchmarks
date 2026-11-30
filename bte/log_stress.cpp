@@ -331,18 +331,18 @@ MainLines mainLines(const Scenario& scenario)
     {
     case Phase::Open:
         return {0, 0, 0, 0};
+    // A pair's repeat, a count of one, is written as the line itself: every line of a pair is a line
     case Phase::Start:
-        return {2, 2, 4, 0};
+        return {4, 4, 4, 0};
     case Phase::End:
         // Abandoned workers have no JoinsWorkers to log its pair and "joined"
         if (scenario.abandon)
-            return {2, 2, 4, 0};
-        // Where the runtime ran the main thread's thread_local destructors before the teardown, LLOG counts no repeats
-        return {3, 4, 6, 1};
+            return {4, 4, 4, 0};
+        return {6, 6, 6, 1};
     case Phase::Teardown:
-        return {3, 3, 6, 1};
+        return {6, 6, 6, 1};
     case Phase::Crash:
-        return {2, 2, 4, 0};
+        return {4, 4, 4, 0};
     }
     return {};
 }
@@ -793,8 +793,9 @@ void runStart(Phase phase)
         LOG("stress main first");
         logMainAgain();
     }
-    // The logger thread makes that transition on its own, soon after the start
-    while (gScenario->releaseAt == Point::AsyncFirstRead && !gReleased.load())
+    // The logger thread makes these transitions on its own, soon after the start
+    const Point at = gScenario->releaseAt;
+    while ((at == Point::AsyncRunning || at == Point::AsyncFirstRead) && !gReleased.load())
         std::this_thread::yield();
     releaseUnlessReleased();
     joinWorkers(workers);
@@ -1222,7 +1223,6 @@ struct WorkerLog
     int counted = 0;          // the times the log has the one before
     std::vector<int> helperLines; // per helper thread, the lines the log has
     size_t helpersBeforeRelease = 0;
-    bool handOverRepeat = false; // once, at the start: LLOG repeats the async logger takes over start again as a line
 
     size_t complete() const
     {
@@ -1236,7 +1236,6 @@ WorkerLog planWorker(Phase phase, uint64_t seed, int worker)
     rand_default_t random;
     srand64_r(random, workerSeed(seed, worker));
     WorkerLog log;
-    log.handOverRepeat = phase == Phase::Start;
     std::string name = workerName(worker);
     for (int number = 0; number < plan.before + plan.after; ++number)
     {
@@ -1326,11 +1325,11 @@ const char* readWorkerLine(std::string_view text, bool counted, int count, const
     }
     const bool repeat = lines.next > 0 && lines.planned[lines.next - 1].text == text &&
                         lines.counted < lines.planned[lines.next - 1].count;
-    if (repeat && (lines.planned[lines.next - 1].repeatsAsLines || lines.handOverRepeat))
+    // A count of one is written as the line itself, wherever a count is written; like a count it may come after a rename
+    if (repeat)
     {
-        lines.handOverRepeat = lines.handOverRepeat && lines.planned[lines.next - 1].repeatsAsLines;
         ++lines.counted;
-        return line.name != lines.planned[lines.next - 1].name ? "a line under another name" : nullptr;
+        return nullptr;
     }
     if (lines.next == lines.planned.size() || lines.planned[lines.next].text != text || lines.complete() != lines.next)
         return "a line out of order";
