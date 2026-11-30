@@ -1,5 +1,6 @@
 #include "random.h"
 #include <assert.h>
+#include <atomic>
 #include <random>
 #ifdef _MSC_VER
 #include <intrin.h>
@@ -241,7 +242,8 @@ template int64_t randRange_r(rand_romu_t& state, int64_t min, int64_t max);
 template int64_t randRange_r(rand_xoroshiro128_t& state, int64_t min, int64_t max);
 template int64_t randRange_r(rand_lehmer64_t& state, int64_t min, int64_t max);
 
-static rand_default_t gRandState = {};
+// 1: each thread draws from a state of its own; 0: the threads share one state
+#define RAND_STATE_PER_THREAD 1
 
 template<typename rand_t>
 inline rand_t getRandomSeedT()
@@ -257,6 +259,9 @@ inline rand_pcg32_t getRandomSeedT<rand_pcg32_t>()
 {
     return getRandomSeed();
 }
+
+#if RAND_STATE_PER_THREAD
+static thread_local rand_default_t gRandState = {};
 
 static inline rand_default_t& randState()
 {
@@ -285,3 +290,50 @@ int64_t randRange(int64_t min, int64_t max)
 {
     return randRange_r(randState(), min, max);
 }
+#else
+static std::atomic<rand_default_t> gRandState {};
+
+// Each step of the shared state goes to one caller: a thread whose exchange fails steps again from the new state
+template<typename T, typename Step>
+static T stepSharedState(Step step)
+{
+    constexpr rand_default_t null = {};
+    rand_default_t state = gRandState.load(std::memory_order_relaxed);
+    if (0 == memcmp(&state, &null, sizeof(null)))
+    {
+        const rand_default_t seed = getRandomSeedT<rand_default_t>();
+        if (gRandState.compare_exchange_strong(state, seed, std::memory_order_relaxed))
+            state = seed;
+    }
+    rand_default_t next;
+    T ret;
+    do
+    {
+        next = state;
+        ret = step(next);
+    } while (!gRandState.compare_exchange_weak(state, next, std::memory_order_relaxed));
+    return ret;
+}
+
+uint32_t rand32()
+{
+    return stepSharedState<uint32_t>([](rand_default_t& state) { return rand32_r(state); });
+}
+
+uint64_t rand64()
+{
+    return stepSharedState<uint64_t>([](rand_default_t& state) { return rand64_r(state); });
+}
+
+void srand64(uint64_t seed)
+{
+    rand_default_t state;
+    srand64_r(state, seed);
+    gRandState.store(state, std::memory_order_relaxed);
+}
+
+int64_t randRange(int64_t min, int64_t max)
+{
+    return stepSharedState<int64_t>([min, max](rand_default_t& state) { return randRange_r(state, min, max); });
+}
+#endif

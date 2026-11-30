@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 #include "format.h"
+#include "FmtArgs.h"
 #include "sysutil.h"
 #include "TestFile.h"
 #include "date.h"
@@ -30,9 +31,11 @@
 #include <io.h>
 #include <share.h>
 #include <windows.h>
+#include <psapi.h>
 #else
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #endif
 #ifdef _MSC_VER
@@ -45,20 +48,21 @@ static const char kNullDevice[] = "NUL";
 static const char kNullDevice[] = "/dev/null";
 #endif
 
-using logdetail::FixedString;
 using logdetail::literalArgs;
-static_assert(literalArgs<FixedString {"%s %d\0\"x\", 5"}, 2>() == std::array<bool, 2> {true, false});
-static_assert(literalArgs<FixedString {"%s %s\0\"a, \\\"b\", c"}, 2>() == std::array<bool, 2> {true, false});
-static_assert(literalArgs<FixedString {"{}\0f(\"a\", \"b\")"}, 1>() == std::array<bool, 1> {false});
-static_assert(literalArgs<FixedString {"{}\0std::pair<int, int> {}"}, 1>() == std::array<bool, 1> {false});
-static_assert(literalArgs<FixedString {"%s\0\"BUY\" == side ? label : \"N/A\""}, 1>() == std::array<bool, 1> {false});
-static_assert(literalArgs<FixedString {"%s %s\0\"a\" \"b\", \"c\"s"}, 2>() == std::array<bool, 2> {true, false});
+using logdetail::quotedArgs;
+static_assert(quotedArgs<literalArgs("\"x\", 5"), 2>() == std::array<bool, 2> {true, false});
+static_assert(quotedArgs<literalArgs("\"a, \\\"b\", c"), 2>() == std::array<bool, 2> {true, false});
+static_assert(quotedArgs<literalArgs("f(\"a\", \"b\")"), 1>() == std::array<bool, 1> {false});
+static_assert(quotedArgs<literalArgs("\"a\", std::pair<int, int> {}"), 2>() == std::array<bool, 2> {false, false});
+static_assert(quotedArgs<literalArgs("\"BUY\" == side ? label : \"N/A\""), 1>() == std::array<bool, 1> {false});
+static_assert(quotedArgs<literalArgs("\"a\" \"b\", \"c\"s"), 2>() == std::array<bool, 2> {true, false});
 static_assert(logdetail::isLiteralSpelling("\"a\" \"b\"") && !logdetail::isLiteralSpelling("\"a\"[0]"));
-static_assert(literalArgs<FixedString {"{} {}\0R\"(\", \"fake\", )\", label"}, 2>() ==
-              std::array<bool, 2> {false, false});
-static_assert(literalArgs<FixedString {"{} {}\0\"a\", u8R\"x(b)x\""}, 2>() == std::array<bool, 2> {false, false});
+static_assert(quotedArgs<literalArgs("R\"(\", \"fake\", )\", label"), 2>() == std::array<bool, 2> {false, false});
+static_assert(quotedArgs<literalArgs("\"a\", u8R\"x(b)x\""), 2>() == std::array<bool, 2> {false, false});
+// Lists without a literal are one template argument, so LOGs that differ only in their arguments' text share their code
+static_assert(literalArgs("a, b") == literalArgs("first(), second<int, int>()"));
 
-// The count of a line "repeated N time(s): <line>", which the logger thread may end in " (the last X s earlier)"
+// The count of a line "repeated N times: <line>", which the logger thread may end in " (the last X s earlier)"
 static size_t repeatsIn(std::string_view message, std::string_view line)
 {
     const std::string_view label = "repeated ";
@@ -67,7 +71,7 @@ static size_t repeatsIn(std::string_view message, std::string_view line)
     size_t repeats = 0;
     const char* end = std::from_chars(message.data() + label.size(), message.data() + message.size(), repeats).ptr;
     std::string_view rest = message.substr(static_cast<size_t>(end - message.data()));
-    const std::string_view unit = repeats == 1 ? " time: " : " times: ";
+    const std::string_view unit = " times: ";
     if (!rest.starts_with(unit) || !rest.substr(unit.size()).starts_with(line))
         return 0;
     rest = rest.substr(unit.size() + line.size());
@@ -348,9 +352,10 @@ static void logStatementsWithLlog()
 }
 
 // An empty line in the file is its prefix alone, whose last character is a space
-static const std::vector<std::string> kStatementLines {
-    "literal line", "", "printf 7 text 1.50", "fmt 7 text 1.5", "custom 3", "a string", "",
-};
+static std::vector<std::string> statementLines()
+{
+    return {"literal line", "", "printf 7 text 1.50", "fmt 7 text 1.5", "custom 3", "a string", ""};
+}
 
 // The file holds these lines in this order, each a whole line
 static bool linesInOrder(const std::string& text, const std::vector<std::string>& lines)
@@ -449,9 +454,32 @@ TEST_F(LogTest, RepeatsAreCounted)
     },
     testing::ExitedWithCode(0), "");
     const std::string text = logged();
-    EXPECT_EQ(count(text, "test hello 1"), count(text, ": test hello 1") + 1);
-    EXPECT_EQ(repeatsOf(text, "test hello 1"), 999999u);
+    EXPECT_EQ(occurrencesOf(text, "test hello 1"), 1000000u);
+    EXPECT_LT(count(text, "test hello 1"), 100u); // counted, not written line by line
     EXPECT_LT(text.rfind("repeated "), text.find("after the repeats"));
+}
+
+// Only a thread's first LOG may call into the logger's .cpp files: in x, x, x, y neither the repeats nor y do
+TEST_F(LogTest, OnlyAThreadsFirstLogCallsIntoTheCpp)
+{
+    EXPECT_EXIT(
+    {
+        LOG("first %d", 1);
+        const uint64_t calls = logCppCalls();
+        const std::string text = "text";
+        for (int i = 0; i < 3; ++i)
+            LOG("x %d", 2);
+        LOG("y %d", 3);
+        for (int i = 0; i < 3; ++i)
+            LOG("x literal");
+        LOG("y literal");
+        for (int i = 0; i < 3; ++i)
+            LOG("x %s", text);
+        LOG("y %s", text);
+        // The exit status is the number of calls; Release builds count none
+        exit(static_cast<int>(logCppCalls() - calls));
+    },
+    testing::ExitedWithCode(0), "");
 }
 
 TEST_F(LogTest, RepeatsArePerThread)
@@ -466,10 +494,9 @@ TEST_F(LogTest, RepeatsArePerThread)
     },
     testing::ExitedWithCode(0), "");
     const std::string text = logged();
-    EXPECT_EQ(count(text, "thread 1 says hello"), count(text, ": thread 1 says hello") + 1);
-    EXPECT_EQ(count(text, "thread 2 says hello"), count(text, ": thread 2 says hello") + 1);
-    EXPECT_EQ(repeatsOf(text, "thread 1 says hello"), 999u);
-    EXPECT_EQ(repeatsOf(text, "thread 2 says hello"), 999u);
+    EXPECT_EQ(occurrencesOf(text, "thread 1 says hello"), 1000u);
+    EXPECT_EQ(occurrencesOf(text, "thread 2 says hello"), 1000u);
+    EXPECT_LT(count(text, "says hello"), 100u);
 }
 
 TEST_F(LogTest, PrintfArguments)
@@ -566,7 +593,7 @@ TEST_F(LogTest, LinesStartWithLocalTime)
     expectTimedLineOnTheWallClock(logged());
 }
 
-// A counter rate converted wrong drifts with the time since the clock was set, so a line 300 ms in shows it
+// A wrong counter rate drifts further from the wall clock with time, so this line is logged 300 ms after the first
 TEST_F(LogTest, ALineLoggedLaterIsStillOnTheWallClock)
 {
     EXPECT_EXIT(
@@ -646,6 +673,17 @@ TEST_F(LogTest, ManyEndedThreadsLeaveTheRunningOneNamed)
     EXPECT_EQ(count(text, fmtStr(" %-20s short thread line\n", "short 1099")), 1u);
 }
 
+TEST_F(LogTest, MainThreadIsLoggedAsMain)
+{
+    EXPECT_EXIT(
+    {
+        LOG("on the main thread");
+        exit(0);
+    },
+    testing::ExitedWithCode(0), "");
+    EXPECT_EQ(count(logged(), fmtStr("%-20s on the main thread\n", "main")), 1u);
+}
+
 TEST_F(LogTest, RenameTagsTheThreadsNextLines)
 {
     EXPECT_EXIT(
@@ -656,9 +694,7 @@ TEST_F(LogTest, RenameTagsTheThreadsNextLines)
     },
     testing::ExitedWithCode(0), "");
     const std::string text = logged();
-#ifdef _WIN32
     EXPECT_EQ(count(text, fmtStr("%-20s before the rename\n", "BeforeRename")), 1u);
-#endif
     EXPECT_EQ(count(text, fmtStr("%-20s after the rename\n", "AfterRename")), 1u);
 }
 
@@ -805,63 +841,130 @@ struct std::formatter<Side> : std::formatter<int>
     }
 };
 
-TEST_F(LogTest, ThrowingFormatterWritesItsLog)
+enum class Exchange { Cboe };
+
+// The logger thread formats the line, so it throws there something that is not a std::exception
+template <>
+struct std::formatter<Exchange> : std::formatter<int>
+{
+    auto format(Exchange exchange, std::format_context& context) const
+    {
+        if (exchange != Exchange::Cboe)
+            return std::formatter<int>::format(0, context);
+        throw 42;
+    }
+};
+
+TEST_F(LogTest, ThrowingFormatterTerminates)
+{
+    EXPECT_DEATH({
+        LOG("venue {}", static_cast<Venue>(7));
+        LOG();
+    }, "");
+    EXPECT_EQ(count(logged(), "formatting \"venue {}\" threw an exception: unknown venue\n"), 1u);
+}
+
+// A class, not an enum: LOG formats it at the call, on the caller's thread
+struct Quote
+{
+    int price;
+};
+
+template <>
+struct std::formatter<Quote> : std::formatter<int>
+{
+    auto format(const Quote& quote, std::format_context& context) const
+    {
+        if (quote.price >= 0)
+            return std::formatter<int>::format(quote.price, context);
+        throw std::invalid_argument("negative price");
+    }
+};
+
+// Formatted by the caller, the exception reaches the caller, and the log names the format
+TEST_F(LogTest, FormatterThrowingAtTheCallThrowsToTheCaller)
 {
     EXPECT_EXIT(
     {
-        LOG("venue {}", static_cast<Venue>(7));
-        LOG("after the throw");
+        try
+        {
+            LOG("quote {}", Quote {-1});
+        }
+        catch (const std::invalid_argument&)
+        {
+            LOG();
+            exit(3);
+        }
         exit(0);
     },
-    testing::ExitedWithCode(0), "");
-    const std::string text = logged();
-    EXPECT_EQ(count(text, "LOG(\"venue {}\", static_cast<Venue>(7)) failed: unknown venue; values: 7\n"), 1u);
-    EXPECT_EQ(count(text, "after the throw\n"), 1u);
+    testing::ExitedWithCode(3), "");
+    EXPECT_EQ(count(logged(), "formatting \"quote {}\" threw an exception: negative price\n"), 1u);
 }
 
-TEST_F(LogTest, FaultingFormatterWritesItsLog)
+// With no async logger the LLOG is formatted by its own thread, which gets the exception
+TEST_F(LogTest, FormatterThrowingInASynchronousLlogThrowsToTheCaller)
+{
+    EXPECT_EXIT(
+    {
+        try
+        {
+            LLOG("venue {}", static_cast<Venue>(7));
+        }
+        catch (const std::out_of_range&)
+        {
+            exit(3);
+        }
+        exit(0);
+    },
+    testing::ExitedWithCode(3), "");
+    EXPECT_EQ(count(logged(), "formatting \"venue {}\" threw an exception: unknown venue\n"), 1u);
+}
+
+// A synchronous LLOG whose formatter threw wrote no line, so an equal LLOG after it is formatted again, not counted
+TEST_F(LogTest, SynchronousLlogWhoseFormatterThrewIsNotRepeated)
+{
+    EXPECT_EXIT(
+    {
+        int thrown = 0;
+        for (int i = 0; i < 2; ++i)
+        {
+            try
+            {
+                LLOG("venue {}", static_cast<Venue>(7));
+            }
+            catch (const std::out_of_range&)
+            {
+                ++thrown;
+            }
+        }
+        exit(thrown == 2 ? 0 : 1);
+    },
+    testing::ExitedWithCode(0), "");
+    EXPECT_EQ(count(logged(), "formatting \"venue {}\" threw an exception: unknown venue\n"), 2u);
+}
+
+TEST_F(LogTest, FormatterThrowingAnythingTerminates)
+{
+    EXPECT_DEATH({
+        LOG("exchange {}", Exchange::Cboe);
+        LOG();
+    }, "");
+    EXPECT_EQ(count(logged(), "formatting \"exchange {}\" threw an exception\n"), 1u);
+}
+
+TEST_F(LogTest, FaultingFormatterCrashesAfterTheLinesBeforeIt)
 {
     EXPECT_DEATH(
     {
+        LOG("the line before the fault");
+        LOG();
         LOG("side {}", Side::Sell);
         LOG();
     },
     "");
     const std::string text = logged();
-    EXPECT_EQ(count(text, "LOG(\"side {}\", Side::Sell) failed: "), 1u);
-    EXPECT_EQ(count(text, "; values: 1\n"), 1u);
-}
-
-// The crash handler builds the failed line on its stack, without the allocator: long values are cut at its bound
-TEST_F(LogTest, FaultingFormatterWithLongValuesWritesABoundedLine)
-{
-    EXPECT_DEATH(
-    {
-        LOG("side {} {}", Side::Sell, std::string(3000, 'v'));
-        LOG();
-    },
-    "");
-    const std::string text = logged();
-    const size_t at = text.find("LOG(\"side {} {}\", Side::Sell, std::string(3000, 'v')) failed: ");
-    ASSERT_NE(at, std::string::npos) << text;
-    const size_t end = text.find('\n', at);
-    ASSERT_NE(end, std::string::npos);
-    EXPECT_LE(end - at, 1024u);
-    EXPECT_NE(text.find("; values: 1, \"vvvv", at), std::string::npos);
-    EXPECT_EQ(text.compare(end - 3, 3, "..."), 0) << "a cut line ends in ...";
-    EXPECT_EQ(text.find(std::string(1000, 'v')), std::string::npos);
-}
-
-// A formatter that throws is written by the logger thread with its allocator at hand: long values come out whole
-TEST_F(LogTest, ThrowingFormatterWithLongValuesWritesThemWhole)
-{
-    EXPECT_EXIT(
-    {
-        LOG("venue {} {}", static_cast<Venue>(7), std::string(3000, 'v'));
-        exit(0);
-    },
-    testing::ExitedWithCode(0), "");
-    EXPECT_EQ(count(logged(), "failed: unknown venue; values: 7, \"" + std::string(3000, 'v') + "\"\n"), 1u);
+    EXPECT_EQ(count(text, "the line before the fault\n"), 1u);
+    EXPECT_EQ(count(text, "side "), 0u);
 }
 
 #if defined(_MSC_VER) && defined(_DEBUG)
@@ -883,7 +986,7 @@ static bool notAllocatedInCrash(int status)
     return status != kAllocatedInCrash;
 }
 
-// The debug heap's hook sees every allocation: a crash flush on the logger thread, the log's first lines, makes none
+// The debug heap's hook sees every allocation: a crash while the logger thread formats the log's first line makes none
 TEST_F(LogTest, ACrashOnTheFirstLogsFormattingAllocatesNothing)
 {
     EXPECT_EXIT(
@@ -893,7 +996,6 @@ TEST_F(LogTest, ACrashOnTheFirstLogsFormattingAllocatesNothing)
         LOG();
     },
     notAllocatedInCrash, "");
-    EXPECT_EQ(count(logged(), "LOG(\"side {} {}\", Side::Sell, std::string(3000, 'v')) failed: "), 1u);
 }
 
 static void startTheLogger()
@@ -916,7 +1018,7 @@ TEST_F(LogTest, ACrashWithAPendingSyncRepeatAllocatesNothing)
 {
     // On its own thread: gtest catches a crash in the test body before the crash handler sees it
     EXPECT_EXIT(std::thread(crashWithAPendingSyncRepeat).join(), notAllocatedInCrash, "");
-    EXPECT_EQ(count(logged(), "repeated 2 times: LLOG(\"pending repeat %d\", 1)\n"), 1u);
+    EXPECT_EQ(count(logged(), "repeated 2 times: \"pending repeat %d\"\n"), 1u);
 }
 #endif
 
@@ -1005,7 +1107,7 @@ TEST_F(LogTest, LlogWritesWhatLogWritesWithoutTheAsyncLogger)
         exit(0);
     },
     testing::ExitedWithCode(0), "");
-    EXPECT_TRUE(linesInOrder(logged(), kStatementLines));
+    EXPECT_TRUE(linesInOrder(logged(), statementLines()));
 }
 
 TEST_F(LogTest, LlogWritesWhatLogWritesAfterTheAsyncLoggerEnded)
@@ -1017,8 +1119,9 @@ TEST_F(LogTest, LlogWritesWhatLogWritesAfterTheAsyncLoggerEnded)
         exit(0);
     },
     testing::ExitedWithCode(0), "");
-    std::vector<std::string> twice = kStatementLines;
-    twice.insert(twice.end(), kStatementLines.begin(), kStatementLines.end());
+    const std::vector<std::string> once = statementLines();
+    std::vector<std::string> twice = once;
+    twice.insert(twice.end(), once.begin(), once.end());
     EXPECT_TRUE(linesInOrder(logged(), twice));
 }
 
@@ -1042,7 +1145,7 @@ TEST_F(LogTest, LlogWithoutTheAsyncLogger)
     EXPECT_LT(text.find("repeated 2 times: same 1"), text.find("fmt 2 two"));
 }
 
-// Takes the lock Quill's backend takes at its start (BackendWorkerLock), so the start fails
+// Takes the lock Quill's logger thread takes at its start (BackendWorkerLock), as a second copy of Quill would
 static void holdQuillBackendLock()
 {
 #ifdef _WIN32
@@ -1053,37 +1156,18 @@ static void holdQuillBackendLock()
 #endif
 }
 
-static void keepTerminate()
+TEST_F(LogTest, ASecondQuillLoggerThreadIsReported)
 {
-    abort();
-}
-
-// The logger's end removes no handler a failed start never installed
-struct ChecksTerminateHandler
-{
-    ~ChecksTerminateHandler()
-    {
-        fputs(std::get_terminate() == keepTerminate ? "[kept]" : "[replaced]", stderr);
-    }
-};
-
-TEST_F(LogTest, FailedStartLogsSynchronously)
-{
-#ifdef __CYGWIN__
-    GTEST_SKIP() << "Backend::start throws inside std::call_once, which on Cygwin ends the process instead";
-#endif
     EXPECT_EXIT(
     {
         holdQuillBackendLock();
-        std::set_terminate(keepTerminate);
-        DestructionManager::manage(5, std::make_shared<ChecksTerminateHandler>());
         LOG("first line");
         LOG("second line");
         exit(0);
     },
-    testing::ExitedWithCode(0), "\\[kept\\]");
+    testing::ExitedWithCode(0), "");
     const std::string text = logged();
-    EXPECT_EQ(count(text, "the async logger did not start: "), 1u);
+    EXPECT_EQ(count(text, "Duplicate backend worker thread detected"), 1u);
     EXPECT_TRUE(linesInOrder(text, {"first line", "second line"}));
 }
 
@@ -1115,7 +1199,7 @@ TEST_F(LogTest, ACrashFlushWritesTheSyncRepeatCountAsTheStatement)
     testing::ExitedWithCode(0), "");
     const std::string text = logged();
     EXPECT_EQ(count(text, "sync line 5\n"), 1u);
-    EXPECT_EQ(count(text, "repeated 2 times: LLOG(\"sync line %d\", 5)\n"), 1u);
+    EXPECT_EQ(count(text, "repeated 2 times: \"sync line %d\"\n"), 1u);
 }
 
 TEST_F(LogTest, SyncRepeatCountComesBeforeTheFirstLog)
@@ -1156,8 +1240,8 @@ TEST_F(LogTest, LogEndsTheSyncRepeatRun)
     },
     testing::ExitedWithCode(0), "");
     const std::string text = logged();
-    EXPECT_TRUE(linesInOrder(text, {"sync run", "repeated 1 time: sync run", "a different line", "sync run"}));
-    EXPECT_EQ(count(text, "repeated 1 time: sync run"), 1u);
+    EXPECT_TRUE(linesInOrder(text, {"sync run", "sync run", "a different line", "sync run"}));
+    EXPECT_EQ(count(text, "sync run"), 3u);
 }
 
 struct LogsSyncRunInDestructor
@@ -1217,7 +1301,7 @@ TEST_F(LogTest, ThreadEndingInDestructionManagerLosesNoLines)
     testing::ExitedWithCode(0), "");
     const std::string text = logged();
     EXPECT_EQ(count(text, "thread line before its end in teardown"), 2u);
-    EXPECT_EQ(count(text, "repeated 1 time: thread line before its end in teardown"), 1u);
+    EXPECT_EQ(count(text, "repeated "), 0u);
 }
 
 // mingw-w64 and Cygwin run no thread_local destructor of a thread ending in DestructionManager's teardown
@@ -1541,6 +1625,191 @@ TEST_F(LogTest, LineTooBigForTheQueueBeforeTheLoggerReads)
     EXPECT_TRUE(linesInOrder(text, {"queued before the big line", "big " + big, "queued after the big line"}));
     EXPECT_EQ(count(text, fmtStr(" %-20s queued after the big line\n", "TooBigLine")), 1u);
 }
+
+static std::atomic<bool> gRaceGo {false};
+
+static void logLinesAtTheGo(int thread, int lines)
+{
+    while (!gRaceGo.load())
+        std::this_thread::yield();
+    for (int i = 0; i < lines; ++i)
+        LOG("racing thread %d line %d", thread, i);
+}
+
+// The thread's lines 0 to lines - 1, each once and in that order
+static bool racingLinesInOrder(const std::string& text, int thread, int lines)
+{
+    size_t at = 0;
+    for (int i = 0; i < lines; ++i)
+    {
+        at = text.find(fmtStr("racing thread %d line %d\n", thread, i), at);
+        if (at == std::string::npos)
+            return false;
+    }
+    const std::string start = fmtStr("racing thread %d line ", thread);
+    int found = 0;
+    for (at = text.find(start); at != std::string::npos; at = text.find(start, at + start.size()))
+        ++found;
+    return found == lines;
+}
+
+// The process's first LOGs, from many threads at the same time: one of them starts the logger, and no line is lost
+TEST_F(LogTest, ManyThreadsFirstLogsAtOnceLoseNoLines)
+{
+    constexpr int kThreads = 32;
+    constexpr int kLines = 200;
+    EXPECT_EXIT(
+    {
+        static_cast<void>(freopen(kNullDevice, "w", stdout)); // keeps the threads' lines out of the test's console
+        std::vector<std::thread> threads;
+        for (int t = 0; t < kThreads; ++t)
+            threads.emplace_back(logLinesAtTheGo, t, kLines);
+        gRaceGo.store(true);
+        for (std::thread& thread : threads)
+            thread.join();
+        exit(0);
+    },
+    testing::ExitedWithCode(0), "");
+    const std::string text = logged();
+    for (int t = 0; t < kThreads; ++t)
+        EXPECT_TRUE(racingLinesInOrder(text, t, kLines)) << "thread " << t;
+}
+
+// Threads that make the first LOGs and end before the logger thread reads write their own lines, and none is lost
+TEST_F(LogTest, ThreadsEndingBeforeTheLoggerReadsLoseNoLines)
+{
+    constexpr int kThreads = 16;
+    constexpr int kLines = 5;
+    EXPECT_EXIT(
+    {
+        static_cast<void>(freopen(kNullDevice, "w", stdout)); // keeps the threads' lines out of the test's console
+        gHoldFirstRead.store(true);
+        setLogTransitionHook(holdFirstRead);
+        std::vector<std::thread> threads;
+        for (int t = 0; t < kThreads; ++t)
+            threads.emplace_back(logLinesAtTheGo, t, kLines);
+        gRaceGo.store(true);
+        for (std::thread& thread : threads)
+            thread.join();
+        gHoldFirstRead.store(false);
+        LOG("after the threads ended");
+        exit(0);
+    },
+    testing::ExitedWithCode(0), "");
+    const std::string text = logged();
+    for (int t = 0; t < kThreads; ++t)
+        EXPECT_TRUE(racingLinesInOrder(text, t, kLines)) << "thread " << t;
+    EXPECT_EQ(count(text, "after the threads ended"), 1u);
+}
+
+#if defined(_WIN32) || defined(__linux__)
+static size_t pageSize()
+{
+#ifdef _WIN32
+    return 4096;
+#else
+    return static_cast<size_t>(sysconf(_SC_PAGESIZE));
+#endif
+}
+
+static bool pageIsInMemory(const unsigned char* page)
+{
+#ifdef _WIN32
+    PSAPI_WORKING_SET_EX_INFORMATION info {};
+    info.VirtualAddress = const_cast<unsigned char*>(page);
+    QueryWorkingSetEx(GetCurrentProcess(), &info, sizeof(info));
+    return info.VirtualAttributes.Valid != 0;
+#else
+    unsigned char state = 0;
+    mincore(const_cast<unsigned char*>(page), 1, &state);
+    return (state & 1) != 0;
+#endif
+}
+
+// A thread's first LOG touches only the page it writes; the logger thread faults in the rest ahead of the thread's LOGs
+static std::atomic<bool> gHoldLoggerStart {false};
+
+// Before Quill's backend lists the threads' queues for the first time
+static void holdLoggerStart(LogTransition transition)
+{
+    while (transition == LogTransition::AsyncRunning && gHoldLoggerStart.load())
+        std::this_thread::yield();
+}
+
+TEST_F(LogTest, LoggerThreadFaultsInTheRestOfAThreadsQueue)
+{
+    EXPECT_EXIT(
+    {
+        gHoldLoggerStart.store(true);
+        setLogTransitionHook(holdLoggerStart);
+        LOG("first line of the queue");
+        const logdetail::Writer& writer = *logdetail::tWriter;
+        const unsigned char* lastPage = writer.storage + writer.mask + 1 - pageSize();
+        const bool before = pageIsInMemory(lastPage);
+        gHoldLoggerStart.store(false);
+        LOG();
+        fprintf(stderr, "[before %d after %d]", before, pageIsInMemory(lastPage));
+        exit(0);
+    },
+    testing::ExitedWithCode(0), "\\[before 0 after 1\\]");
+}
+#endif
+
+#if defined(_MSC_VER) && defined(_DEBUG)
+// The C runtime's own allocations fail, among them the one _beginthreadex makes, so no thread can be made
+static int failCrtAllocation(int allocType, void*, size_t, int blockType, long, const unsigned char*, int)
+{
+    return allocType == _HOOK_FREE || blockType != _CRT_BLOCK;
+}
+
+static void failTheLoggerThread(LogTransition transition)
+{
+    if (transition == LogTransition::AsyncPublished)
+    {
+        // Another thread queues its lines while the logger is published and its thread not made yet
+        gStep.store(1);
+        while (gStep.load() != 2)
+            std::this_thread::yield();
+        _CrtSetAllocHook(failCrtAllocation);
+    }
+    // The failed start's first line opens the log file
+    if (transition == LogTransition::SyncLogOpen)
+        _CrtSetAllocHook(nullptr);
+}
+
+static void queueThenLogAfterTheFailedStart()
+{
+    while (gStep.load() != 1)
+        std::this_thread::yield();
+    for (int i = 0; i < 3; ++i)
+        LOG("queued before the failed start %d", i);
+    gStep.store(2);
+    while (gStep.load() != 3)
+        std::this_thread::yield();
+    LOG("logged after the failed start");
+}
+
+// Lines a thread queued before the logger thread failed to start are written, before that thread's later lines
+TEST_F(LogTest, LinesQueuedBeforeAFailedStartAreWritten)
+{
+    EXPECT_EXIT(
+    {
+        setLogTransitionHook(failTheLoggerThread);
+        std::thread other(queueThenLogAfterTheFailedStart);
+        LOG("the first LOG");
+        gStep.store(3);
+        other.join();
+        LOG();
+        exit(0);
+    },
+    testing::ExitedWithCode(0), "");
+    const std::string text = logged();
+    EXPECT_EQ(count(text, "the async logger did not start: "), 1u);
+    EXPECT_TRUE(linesInOrder(text, {"queued before the failed start 0", "queued before the failed start 1",
+                                    "queued before the failed start 2", "logged after the failed start"}));
+    EXPECT_EQ(count(text, "the first LOG"), 1u);
+}
+#endif
 
 #ifdef _WIN32
 TEST_F(LogTest, TerminatedThreadLinesAreWritten)
@@ -1911,6 +2180,36 @@ TEST_F(LogTest, LogFromEarlyInitializer)
     EXPECT_EQ(count(logged(), "logged from an early initializer"), 1u);
 }
 
+// The early line comes before the main thread is called "main", so it has no name; the main thread's later lines do
+TEST_F(LogTest, MainThreadIsNamedAfterAnEarlyLog)
+{
+    setenv("LOG_EARLY_INIT_TEST", "1", 1);
+    EXPECT_EXIT(
+    {
+        LOG("on the main thread after the early line");
+        exit(0);
+    },
+    testing::ExitedWithCode(0), "");
+    unsetenv("LOG_EARLY_INIT_TEST");
+    const std::string text = logged();
+    EXPECT_EQ(count(text, fmtStr("%-20s logged from an early initializer\n", "")), 1u);
+    EXPECT_EQ(count(text, fmtStr("%-20s on the main thread after the early line\n", "main")), 1u);
+}
+
+// setThreadName in an early initializer comes before the main thread would be called "main": its name stays
+TEST_F(LogTest, EarlySetThreadNameIsKept)
+{
+    setenv("LOG_EARLY_INIT_TEST", "rename", 1);
+    EXPECT_EXIT(
+    {
+        LOG("on the main thread named early");
+        exit(0);
+    },
+    testing::ExitedWithCode(0), "");
+    unsetenv("LOG_EARLY_INIT_TEST");
+    EXPECT_EQ(count(logged(), fmtStr("%-20s on the main thread named early\n", "early name")), 1u);
+}
+
 struct CapturedLine
 {
     uint32_t threadId;
@@ -1927,7 +2226,10 @@ static const std::string_view kHoldTheLoggerThread = "hold the logger thread";
 // Inside the logger thread's check of pending counts: the late repeats stop, then the check is held half a second
 static void stopLateRepeatsAndHoldTheCheck()
 {
-    gStep.store(2);
+    // Only while the repeater runs: once the case ended, the holder's exit can write this count too
+    int repeating = 1;
+    if (!gStep.compare_exchange_strong(repeating, 2))
+        return;
     while (gStep.load() == 2)
         std::this_thread::yield();
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
@@ -1949,7 +2251,7 @@ static void captureLine(uint32_t threadId, std::string_view threadName, std::str
         gCaptured.push_back({threadId, std::string(threadName), std::string(message)});
     }
     // Written late, the count ends in " (the last N s earlier)"
-    if (message.starts_with("repeated 1 time: hold the check"))
+    if (message.starts_with("repeated 2 times: hold the check"))
         stopLateRepeatsAndHoldTheCheck();
     if (message == kStraddlingRecord || message == kHoldTheLoggerThread)
         holdTheLoggerThread();
@@ -2023,20 +2325,16 @@ static void logFmt()
     LOG("escaped {{}} {}", 7);
 }
 
-static void logBadWidths()
+TEST_F(LogTest, InvalidFormatWidthTerminates)
 {
-    LOG("{:{}}", 42, -1);
-    LOG("{:{}}", Counter {7}, -1);
-    LOG("after the bad widths");
+    EXPECT_DEATH({ LOG("{:{}}", 42, -1); LOG(); }, "");
+    EXPECT_EQ(count(logged(), "formatting \"{:{}}\" threw an exception: "), 1u);
 }
 
-TEST_F(LogLinesTest, FormatErrorIsWrittenAsTheLine)
+// A custom type is formatted by the LOG's caller, so its exception reaches the caller
+TEST_F(LogTest, InvalidFormatWidthOfACustomTypeThrows)
 {
-    const std::vector<std::string> lines = linesOf(logBadWidths);
-    ASSERT_EQ(lines.size(), 3u);
-    EXPECT_TRUE(lines[0].starts_with("bad format \"{:{}}\": ")) << lines[0];
-    EXPECT_TRUE(lines[1].starts_with("bad format \"{:{}}\": ")) << lines[1];
-    EXPECT_EQ(lines[2], "after the bad widths");
+    EXPECT_THROW(LOG("{:{}}", Counter {7}, -1), std::format_error);
 }
 
 TEST_F(LogLinesTest, FmtFields)
@@ -2151,8 +2449,8 @@ TEST_F(LogLinesTest, ArraysSpelledLikeLiteralsAreCopied)
 
 TEST_F(LogLinesTest, LlogWritesWhatLogWrites)
 {
-    EXPECT_EQ(linesOf(logStatementsWithLog), kStatementLines);
-    EXPECT_EQ(linesOf(logStatementsWithLlog), kStatementLines);
+    EXPECT_EQ(linesOf(logStatementsWithLog), statementLines());
+    EXPECT_EQ(linesOf(logStatementsWithLlog), statementLines());
 }
 
 static void logChangedArguments()
@@ -2187,9 +2485,36 @@ static void logRepeats()
 TEST_F(LogLinesTest, RepeatsAreCounted)
 {
     const std::vector<std::string> expected {
-        "same 1", "repeated 4 times: same 1", "other", "same 1", "repeated 1 time: same 1",
+        "same 1", "repeated 4 times: same 1", "other", "same 1", "same 1",
     };
     EXPECT_EQ(linesOf(logRepeats), expected);
+}
+
+// Each LOG() waits until the logger thread has read and written the line before it
+static void repeatALineTheLoggerThreadRead()
+{
+    LOG("read repeat");
+    LOG();
+    LOG("read repeat");
+    LOG("read repeat");
+    LOG("after the read repeats");
+    LOG("split repeat");
+    LOG();
+    LOG("split repeat");
+    LOG();
+    LOG("split repeat");
+    LOG("split repeat");
+    LOG();
+}
+
+// The queue keeps the line the logger thread read, so repeats added to it later are all counted, each exactly once
+TEST_F(LogLinesTest, RepeatsOfALineAlreadyReadAreCounted)
+{
+    const std::vector<std::string> expected {
+        "read repeat", "repeated 2 times: read repeat", "after the read repeats",
+        "split repeat", "split repeat", "repeated 2 times: split repeat",
+    };
+    EXPECT_EQ(linesOf(repeatALineTheLoggerThreadRead), expected);
 }
 
 static void logLookAlikes()
@@ -2208,7 +2533,7 @@ TEST_F(LogLinesTest, OnlyEqualArgumentsRepeat)
 {
     const std::vector<std::string> expected {
         "n 1", "n 2", "s a", "s ab", "0", "-0", std::format("{}", std::numeric_limits<double>::quiet_NaN()),
-        std::format("repeated 1 time: {}", std::numeric_limits<double>::quiet_NaN()),
+        std::format("{}", std::numeric_limits<double>::quiet_NaN()),
     };
     EXPECT_EQ(linesOf(logLookAlikes), expected);
 }
@@ -2228,8 +2553,8 @@ static void logRepeatedText()
 TEST_F(LogLinesTest, TextRepeatsAreCounted)
 {
     const std::vector<std::string> expected {
-        "text line", "repeated 2 times: text line", "llog 1", "repeated 1 time: llog 1",
-        "counter 7", "repeated 1 time: counter 7", "literal line", "repeated 2 times: literal line",
+        "text line", "repeated 2 times: text line", "llog 1", "llog 1",
+        "counter 7", "counter 7", "literal line", "repeated 2 times: literal line",
     };
     EXPECT_EQ(linesOf(logRepeatedText), expected);
 }
@@ -2244,7 +2569,7 @@ static void logRepeatText()
 TEST_F(LogLinesTest, RepeatTextFromTheCallerIsLogged)
 {
     const std::vector<std::string> expected {
-        "repeated 5 times: a", "a", "repeated 1 time: a",
+        "repeated 5 times: a", "a", "a",
     };
     EXPECT_EQ(linesOf(logRepeatText), expected);
 }
@@ -2319,10 +2644,10 @@ static void overwriteTheStraddlingRecord()
     }
     logExpected(std::string(bytesToTheStraddle() - textRecordSize(0), 'f'));
     LOG();
-    LOG(kStraddlingRecord);
-    LOG(kStraddlingRecord);
+    for (int i = 0; i < 3; ++i)
+        LOG(kStraddlingRecord);
     gExpectedLines.emplace_back(kStraddlingRecord);
-    gExpectedLines.push_back("repeated 1 time: " + std::string(kStraddlingRecord));
+    gExpectedLines.push_back("repeated 2 times: " + std::string(kStraddlingRecord));
     while (gStep.load() != 1)
         std::this_thread::yield();
     // As big as the ring: the logger thread has read the repeated record, so this lands right after it in the same ring
@@ -2415,8 +2740,8 @@ static void logSlowLines()
 
 static void repeatThenWaitForTheCount()
 {
-    LOG("repeat behind slow lines");
-    LOG("repeat behind slow lines");
+    for (int i = 0; i < 3; ++i)
+        LOG("repeat behind slow lines");
     while (gStep.load() != 2)
         std::this_thread::yield();
 }
@@ -2429,7 +2754,7 @@ TEST_F(LogLinesTest, IdleCountFollowsALineThatWaitsToBeWritten)
     slow.join();
     uint32_t id = 0;
     std::thread repeater([&id] { id = logThreadId(); repeatThenWaitForTheCount(); });
-    EXPECT_TRUE(waitForLoggerThreadRepeats("repeat behind slow lines", 1));
+    EXPECT_TRUE(waitForLoggerThreadRepeats("repeat behind slow lines", 2));
     gStep.store(2);
     repeater.join();
     LOG();
@@ -2444,14 +2769,18 @@ TEST_F(LogLinesTest, IdleCountFollowsALineThatWaitsToBeWritten)
     }
     ASSERT_EQ(lines.size(), 2u);
     EXPECT_EQ(lines[0], "repeat behind slow lines");
-    EXPECT_EQ(repeatsIn(lines[1], "repeat behind slow lines"), 1u);
+    EXPECT_EQ(repeatsIn(lines[1], "repeat behind slow lines"), 2u);
 }
 
 static void repeatUntilTold()
 {
     LOG("running repeat");
     while (gStep.load() != 2)
+    {
         LOG("running repeat");
+        // Blocks for a moment each time: a loop that never blocks can keep the logger thread from running
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
 }
 
 TEST_F(LogLinesTest, LoggerThreadWritesARunningCountEachSecond)
@@ -2481,19 +2810,20 @@ static void repeatAcrossRename()
     LOG("renamed repeat");
 }
 
-// A rename keeps the run going; the count goes out under the new name
-TEST_F(LogLinesTest, RepeatsCountOnAcrossARename)
+// A rename ends the run: the count goes out under the old name, the next line under the new one
+TEST_F(LogLinesTest, RepeatsEndAtARename)
 {
-    const std::vector<std::string> expected {"renamed repeat", "repeated 2 times: renamed repeat"};
+    const std::vector<std::string> expected {"renamed repeat", "renamed repeat", "renamed repeat"};
     EXPECT_EQ(linesOf(repeatAcrossRename), expected);
     std::lock_guard lock(gCapturedMutex);
+    std::vector<std::string> names;
     for (const CapturedLine& line : gCaptured)
     {
-        if (line.message == "repeated 2 times: renamed repeat")
-        {
-            EXPECT_EQ(line.threadName, "AfterRepeats");
-        }
+        if (line.message.ends_with("renamed repeat"))
+            names.push_back(line.threadName);
     }
+    const std::vector<std::string> expectedNames {"BeforeRepeats", "BeforeRepeats", "AfterRepeats"};
+    EXPECT_EQ(names, expectedNames);
 }
 
 static void repeatUntilTheCheckStopsIt()
@@ -2501,7 +2831,13 @@ static void repeatUntilTheCheckStopsIt()
     LOG("late repeat");
     gStep.store(1);
     while (gStep.load() == 1)
+    {
         LOG("late repeat");
+        // Blocks for a moment each time: a loop that never blocks can keep the logger thread from running
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    // The held check sees the count change even when this thread did not run since the check before it
+    LOG("late repeat");
     int stopped = 2;
     gStep.compare_exchange_strong(stopped, 3);
     while (gStep.load() != 4)
@@ -2510,8 +2846,8 @@ static void repeatUntilTheCheckStopsIt()
 
 static void repeatHoldTheCheck()
 {
-    LOG(kHoldTheCheck);
-    LOG(kHoldTheCheck);
+    for (int i = 0; i < 3; ++i)
+        LOG(kHoldTheCheck);
     while (gStep.load() != 4)
         std::this_thread::yield();
 }
@@ -2543,4 +2879,200 @@ TEST_F(LogLinesTest, LateCountSaysWhenItsLastRepeatWas)
     gStep.store(4);
     repeater.join();
     holder.join();
+}
+
+// A chain of calls passing an FmtArgs on, as a library's log callbacks do; below 0 the last one drops the line
+static void fmtHop(int hops, const FmtArgs& args)
+{
+    if (hops < 0)
+        return;
+    if (hops > 0)
+    {
+        fmtHop(hops - 1, args);
+        return;
+    }
+    vLOG(args);
+}
+
+template <typename... Args>
+static void fmtLog(int hops, FmtString<Args...> format, const Args&... args)
+{
+    fmtForward<&fmtHop>(hops, format, args...);
+}
+
+enum class FmtSide { Buy = 1, Sell = -1 };
+
+static void logThroughFmtArgs()
+{
+    const std::string reason = "price moved";
+    const std::string_view venue = "ISLAND";
+    char buffer[16] = "buffer";
+    fmtLog(3, "order {} rejected: {}", 7, reason);
+    fmtLog(3, "printf %d %u %lld %.2f %s %s %c %d", -5, 6u, -7LL, 2.5, "literal", buffer, 'z', FmtSide::Sell);
+    fmtLog(3, "fmt {} {} {} {}", true, venue, 1.25, -3);
+    fmtLog(3, "no placeholders");
+    fmtLog(3, "printf 100%% %s", reason.c_str());
+    fmtLog(3, "counter {}", Counter {4});
+}
+
+TEST_F(LogLinesTest, FmtArgsWriteWhatLogWrites)
+{
+    const std::vector<std::string> expected {"order 7 rejected: price moved", "printf -5 6 -7 2.50 literal buffer z -1",
+                                             "fmt true ISLAND 1.25 -3", "no placeholders", "printf 100% price moved",
+                                             "counter 4"};
+    EXPECT_EQ(linesOf(logThroughFmtArgs), expected);
+}
+
+// The caller's text is gone before the logger thread formats the line: the record must hold a copy
+static void logFreedTextThroughFmtArgs()
+{
+    auto* text = new std::string(100, 'a');
+    auto* view = new std::string(50, 'v');
+    char* buffer = new char[32];
+    memcpy(buffer, "heap buffer", 12);
+    fmtLog(2, "freed {} {}", *text, std::string_view(*view));
+    fmtLog(2, "freed %s", buffer);
+    std::fill(text->begin(), text->end(), 'x');
+    std::fill(view->begin(), view->end(), 'x');
+    memcpy(buffer, "overwritten", 12);
+    delete text;
+    delete view;
+    delete[] buffer;
+}
+
+TEST_F(LogLinesTest, FmtArgsCopyTheirText)
+{
+    const std::vector<std::string> expected {"freed " + std::string(100, 'a') + " " + std::string(50, 'v'),
+                                             "freed heap buffer"};
+    EXPECT_EQ(linesOf(logFreedTextThroughFmtArgs), expected);
+}
+
+static void fmtWarnSink(int, const FmtArgs& args)
+{
+    vLOG(LogLevel::Warn, args);
+}
+
+static void logWithLevelThroughFmtArgs()
+{
+    fmtForward<&fmtWarnSink>(0, "order {} rejected", 7);
+    fmtForward<&fmtWarnSink>(0, "counter {}", Counter {4});
+    fmtForward<&fmtWarnSink>(0, "plain");
+}
+
+TEST_F(LogLinesTest, FmtArgsLevelStartsTheLine)
+{
+    const std::vector<std::string> expected {"[WARN] order 7 rejected", "[WARN] counter 4", "[WARN] plain"};
+    EXPECT_EQ(linesOf(logWithLevelThroughFmtArgs), expected);
+}
+
+static void logDroppedThroughFmtArgs()
+{
+    fmtLog(-1, "dropped {}", 1);
+    fmtLog(0, "kept");
+}
+
+TEST_F(LogLinesTest, FmtArgsDroppedWriteNothing)
+{
+    const std::vector<std::string> expected {"kept"};
+    EXPECT_EQ(linesOf(logDroppedThroughFmtArgs), expected);
+}
+
+static std::string gFmtFormatted;
+
+static void fmtFormatSink(int, const FmtArgs& args)
+{
+    gFmtFormatted = args.format();
+}
+
+template <typename... Args>
+static std::string fmtFormat(FmtString<Args...> format, const Args&... args)
+{
+    fmtForward<&fmtFormatSink>(0, format, args...);
+    return gFmtFormatted;
+}
+
+TEST(FmtArgs, FormatNow)
+{
+    EXPECT_EQ(fmtFormat("order {} rejected: {}", 7, std::string("late")), "order 7 rejected: late");
+    // A view of part of a text has no NUL after it, which printf needs
+    EXPECT_EQ(fmtFormat("view %s|", std::string_view("abcdef").substr(0, 3)), "view abc|");
+    EXPECT_EQ(fmtFormat("%d %s %.1f", FmtSide::Buy, "x", 0.25f), "1 x 0.2");
+    EXPECT_EQ(fmtFormat("counter {}", Counter {5}), "counter 5");
+    EXPECT_EQ(fmtFormat("plain"), "plain");
+}
+
+TEST(FmtArgs, RuntimeErrorMessage)
+{
+    const auto message = [](auto raise) -> std::string {
+        try
+        {
+            raise();
+        }
+        catch (const std::runtime_error& error)
+        {
+            return error.what();
+        }
+        ADD_FAILURE() << "expected std::runtime_error";
+        return {};
+    };
+    EXPECT_EQ(message([] { throw_runtime_error("order %04d: %s", 7, std::string_view("late!").substr(0, 4)); }),
+              "order 0007: late");
+    EXPECT_EQ(message([] { throw_runtime_error("order {:04}: {}", 7, Counter {5}); }), "order 0007: 5");
+    const char* runtimeFormat = "order %d";
+    EXPECT_EQ(message([&] { throw_runtime_error(runtimeFormat, 7); }), "order 7");
+}
+
+static std::vector<std::string> gFmtSeen;
+
+static void fmtIterateSink(int, const FmtArgs& args)
+{
+    gFmtSeen.clear();
+    for (size_t i = 0; i < args.size(); ++i)
+    {
+        const FmtArg arg = args[i];
+        switch (arg.type())
+        {
+        case FmtType::Bool:
+            gFmtSeen.push_back(std::format("bool {}", arg.asInt()));
+            break;
+        case FmtType::Char:
+            gFmtSeen.push_back(std::format("char {}", static_cast<char>(arg.asInt())));
+            break;
+        case FmtType::Int:
+            gFmtSeen.push_back(std::format("int {}", arg.asInt()));
+            break;
+        case FmtType::UInt:
+            gFmtSeen.push_back(std::format("uint {}", arg.asUInt()));
+            break;
+        case FmtType::Float:
+            gFmtSeen.push_back(std::format("float {}", arg.asDouble()));
+            break;
+        case FmtType::Text:
+            gFmtSeen.push_back(std::format("text {}", arg.asText()));
+            break;
+        case FmtType::Pointer:
+            gFmtSeen.push_back(std::format("pointer {}", arg.asPointer() == &gFmtSeen));
+            break;
+        case FmtType::Other:
+            gFmtSeen.push_back("other");
+            break;
+        }
+    }
+}
+
+TEST(FmtArgs, IterateTypesAndValues)
+{
+    const void* pointer = &gFmtSeen;
+    const int16_t small = -300;
+    const uint8_t byte = 200;
+    fmtForward<&fmtIterateSink>(0, "%d %c %d %u %f %s %s %s %p %d %llu %d %u", true, 'c', -5, 7u, 2.5,
+                                std::string("text"), std::string_view("view"), "literal", pointer, FmtSide::Sell,
+                                18446744073709551615ULL, small, byte);
+    const std::vector<std::string> expected {"bool 1", "char c", "int -5", "uint 7", "float 2.5", "text text",
+                                             "text view", "text literal", "pointer true", "int -1",
+                                             "uint 18446744073709551615", "int -300", "uint 200"};
+    EXPECT_EQ(gFmtSeen, expected);
+    fmtForward<&fmtIterateSink>(0, "{} {}", Counter {1}, 2.0f);
+    const std::vector<std::string> custom {"other", "float 2"};
+    EXPECT_EQ(gFmtSeen, custom);
 }

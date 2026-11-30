@@ -21,10 +21,7 @@ using namespace quill;
 class HoldingSink : public Sink
 {
 public:
-  void write_log(MacroMetadata const*, uint64_t, std::string_view, std::string_view, std::string const&,
-                 std::string_view, LogLevel, std::string_view, std::string_view,
-                 std::vector<std::pair<std::string, std::string>> const*, std::string_view,
-                 std::string_view) override
+  void write_log(LogRecord const&) override
   {
     size_t const write = writes.fetch_add(1) + 1;
     while (released.load() < write)
@@ -33,7 +30,7 @@ public:
     }
   }
 
-  void flush_sink() override {}
+  void flush_sink(SinkFlushReason) override {}
 
   std::atomic<size_t> writes{0};
   std::atomic<size_t> released{0};

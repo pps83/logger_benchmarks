@@ -1,3 +1,4 @@
+- [v14.0.0](#v1400)
 - [v13.1.0](#v1310)
 - [v13.0.0](#v1300)
 - [v12.2.2](#v1222)
@@ -102,6 +103,423 @@
 - [v1.2.0](#v120)
 - [v1.1.0](#v110)
 - [v1.0.0](#v100)
+
+## v14.0.0
+
+### Breaking Changes
+
+- With C++20, the `const char[N]` format string of a macro-free call such as `quill::info()` must be
+  a string literal or a `constexpr` array with static storage, so a local array no longer compiles:
+
+  ```cpp
+  char const fmt[] = "Request {}";
+  quill::info(logger, +fmt, id); // was quill::info(logger, fmt, id)
+  // or alternatively: quill::info(logger, &fmt[0], id);
+  ```
+- GCC 8 is the oldest supported GCC. The `<experimental/filesystem>` fallback for GCC 7, which no
+  longer compiled, is removed with the `QUILL_HAS_FILESYSTEM` and
+  `QUILL_HAS_EXPERIMENTAL_FILESYSTEM` macros.
+- `Sink::write_log()`, `Sink::write_metric()`, `Filter::filter()` and the protected
+  `StreamSink::estimate_write_size()` take a single `LogRecord` or `MetricRecord`, and a custom JSON
+  sink overrides `generate_json_message(LogRecord const& record, char const* message_format)`. Sinks
+  implement one `flush_sink(SinkFlushReason)`, and record fields added later will not break custom
+  sinks and filters again.
+- Logger creation takes its clock as `ClockSource::tsc()`, `ClockSource::system()` or
+  `ClockSource::custom(clock)`, in place of the `ClockSourceType` and `UserClockSource*` arguments.
+- `loglevel_from_string()` is renamed to `log_level_from_string()`.
+- `UserClockSource::now()` is `noexcept`. Add `noexcept` to existing overrides and keep them free of
+  Quill logging calls, since they run while a record occupies the calling thread's queue.
+- Custom frontend options must derive from `quill::FrontendOptions`; a standalone struct no longer
+  compiles. Options added in later versions are then inherited.
+- `QUILL_ENABLE_IMMEDIATE_FLUSH` is no longer read: to compile out the immediate-flush check, set
+  `enable_immediate_flush = false` in custom frontend options instead of defining
+  `QUILL_ENABLE_IMMEDIATE_FLUSH=0`. `Logger::log_statement()` and `log_statement_runtime_metadata()`
+  no longer take the flag as a template argument, and CSV and signal-handler messages follow the
+  logger's flush policy.
+- `FileSinkConfig::set_open_mode()` throws `QuillError` for modes other than `"a"` and `"w"` (or
+  `"ab"` and `"wb"`), which previously failed to open on POSIX or, for `"r+"` on Windows, overwrote
+  the file from its start.
+- Custom codecs use `quill::SizeCacheVector` instead of `quill::detail::SizeCacheVector`, whose
+  `assign()` is removed; no Quill codec used it.
+- The protected `FileSink` helpers `format_datetime_string()` and `append_datetime_to_filename()`
+  are free functions in `quill::detail`, and `extract_stem_and_extension()` is removed: use
+  `path.parent_path() / path.stem()` and `path.extension()`. The protected
+  `JsonSink::_append_json_escaped()` is renamed to `append_json_escaped()`.
+- The protected `FileSink::open_file()`, `close_file()` and `fsync_file()` return `bool`, which is
+  `false` when the call failed in a `QUILL_NO_EXCEPTIONS` build. A class derived from `FileSink`
+  that hides them must return `bool` too, to be the base of a `RotatingSink`.
+- Custom sinks that derive from `RotatingSink` and use its protected list of rotated files,
+  `_created_files`, now get a `std::vector` instead of a `std::deque`.
+- Removed `ConsoleSinkConfig::Colours::set_colours_enabled()` and `colours_enabled()`, which had no
+  effect, and `PrometheusSink::Options`, which no constructor accepted. Use
+  `ConsoleSinkConfig::set_colour_mode()` to disable colours.
+- `LoggerBase::mark_invalid()` is now protected; remove loggers with `Frontend::remove_logger()` or
+  `Frontend::remove_logger_blocking()`. The unused macros `QUILL_CPLUSPLUS`, `QUILL_HAS_INCLUDE`,
+  `QUILL_HAS_CPP_ATTRIBUTE` and `QUILL_MAGIC_SEPARATOR` are removed.
+
+### API and Behaviour Changes
+
+- Quill's own CMake, Meson and Bazel builds, e.g. of its tests and examples, use C++20 when no
+  standard is set, and projects that add Quill keep their own standard. C++17 is still supported:
+  set `CMAKE_CXX_STANDARD=17`, `cpp_std=c++17` or `--cxxopt=-std=c++17`.
+- With a `BackendOptions::sleep_duration` of 0, the backend now pauses for
+  `BackendOptions::spin_wait_duration`, 10 μs by default, each time it finds every queue empty,
+  which lowers the latency of the logging threads. Set it to 0 to read the queues again without a
+  pause.
+- Each record in a frontend queue is padded to a multiple of 8 bytes, so a bounded queue holds
+  fewer of the records whose size was not one already before it blocks or drops, e.g. about a
+  tenth fewer of a statement with one `int` or one short string argument.
+- With Clang, an untagged macro-free call that spans several lines can report the line of its
+  format string.
+- On Windows, a blocked producer using a `BoundedBlocking` or `UnboundedBlocking` queue yields
+  between retries when `FrontendOptions::blocking_queue_retry_interval_ns` is below 1 ms
+  (800 ns by default). The previous `Sleep()` calls cut throughput by about two thirds when a
+  producer filled its queue.
+- `BackendOptions::sleep_duration` defaults to 500 μs instead of 100 μs, and to 10 ms on Android,
+  so an idle backend thread wakes up less often on a shared core and on battery-powered devices. A
+  record logged while the backend sleeps reaches the sinks when it wakes up, or at once after
+  `Backend::notify()`.
+- Creating loggers whose `FrontendOptions` values differ throws `QuillError`, as does passing
+  options with other values to `Backend::start<TFrontendOptions>()` with `SignalHandlerOptions` or,
+  on Windows, to `init_signal_handler<TFrontendOptions>()`. Mixing queue types previously crashed on
+  the first log call from a thread that used both loggers.
+- `Frontend::create_sink<TSink>()` and `Frontend::create_or_get_sink<TSink>()` return
+  `std::shared_ptr<TSink>`, so configuring the created sink no longer needs a cast. Code that
+  relied on both returning `std::shared_ptr<Sink>`, such as a conditional expression that selects
+  between two sink types, needs an explicit conversion.
+- `FileSink` buffers records in a write buffer of its own on every platform, as it already did on
+  Windows, by default 64 KiB, or 256 KiB on Windows, where it was 64 KiB. Pass `0` to
+  `FileSinkConfig::set_write_buffer_size()` to write each record through the handle that the
+  `FileEventNotifier` callbacks receive, e.g. to buffer it with `setvbuf()`; on Windows `0` used to
+  select the default size.
+- When a write to the file fails, e.g. on a full disk, a `FileSink` keeps the records in its write
+  buffer, and the rest of a record larger than the buffer, and writes them once a later write
+  succeeds, unless a `RotatingFileSink` rotates the file in the meantime; on Linux and macOS the C
+  library could discard them.
+- `CsvWriter(filename)` appends by default instead of truncating the file. Pass `'w'` to truncate
+  an existing file.
+- With a `RotatingFileSinkConfig`, the header of a `CsvWriter` counts towards
+  `rotation_max_file_size` in every file, and a time rotation skips a file that was opened empty
+  and holds only the header.
+- A `CsvWriter` with `should_write_header=true` throws `QuillError` when its file already has a
+  sink that does not write that header, e.g. the one of a writer with `should_write_header=false`.
+  Create the writer that writes the header first.
+- A `RotatingFileSink` throws `QuillError` when its startup cleanup or recovery needs to list the
+  directory of its file and cannot, e.g. one that the process may write to but not read. Before,
+  it was created with rotation disabled and wrote one file without a size limit.
+- With open mode `'a'`, a `RotatingFileSink` recovers the backups of an earlier run only when their
+  names are spelled as the configured file name, also on a filesystem that ignores case or Unicode
+  normalization. With `set_overwrite_rolled_files(false)`, a rotation no longer renames a file over
+  a backup that the sink does not track: the sink keeps writing to its current file instead.
+- A timestamp pattern that repeats `%Qms`, `%Qus` or `%Qns`, such as `"%S.%Qms %Qms"`, is rejected
+  like one that mixes them: the logger's records are not written and the error is reported through
+  `BackendOptions::error_notifier`, and in `QUILL_NO_EXCEPTIONS` builds the process aborts. Before,
+  the repeated specifier was printed as written on Linux and failed every record on Windows.
+- In `QUILL_NO_EXCEPTIONS` builds, an I/O failure of a `FileSink`, `RotatingFileSink`, `StreamSink`
+  or `SystemdSink` on the backend thread, such as a full disk or a log directory that was removed,
+  and `LOG_BACKTRACE` without `init_backtrace()`, are reported through
+  `BackendOptions::error_notifier` instead of ending the process. A sink that cannot open its file
+  when it is created still ends the process.
+- `Frontend::get_valid_logger()` is no longer `noexcept`: for a logger created with another
+  `FrontendOptions` type it throws `QuillError`, as `get_logger()` does, instead of calling
+  `std::terminate()`.
+- On POSIX, with the built-in signal handler, Ctrl-C and `SIGTERM` still flush the logs but now
+  terminate the process by the signal, so shell loops and supervisors see the interruption. As PID 1
+  of a container, where the kernel ignores that signal, the process exits with status
+  `128 + signal`.
+- `SIGBUS` is one of the default `SignalHandlerOptions::catchable_signals`, and `Backend::stop()`
+  restores the signal handlers installed before `Backend::start()` instead of resetting them to the
+  default.
+- File sinks on POSIX create files with permissions from the process umask, as `fopen()` does,
+  instead of always 0644.
+- With the default `Registry::InsertBehavior::Merge`, `PrometheusSink::unregister_metric()` leaves a
+  family in the registry when it removes its last series, as the application may hold the same
+  family, which it lost before. Registering that name again with another metric type or other
+  constant labels then throws.
+- An unbounded queue that cannot grow because memory is exhausted blocks or drops the message like
+  a full queue, instead of throwing from the `LOG_*` call. A message or MDC update too large for the
+  current queue is then dropped and reported separately through `BackendOptions::error_notifier`.
+- Logging and metric calls take the timestamp of a record immediately before publishing it, so a
+  call that copies a large payload or waits for queue space records the time after that work.
+- The backend reports through `BackendOptions::error_notifier` when it writes a record out of
+  timestamp order, e.g. one that a delayed thread published after a newer record of another thread,
+  and suggests a larger `log_timestamp_ordering_grace_period`. It reports again only when it would
+  suggest a larger value.
+- A custom `BackendOptions::check_printable_char` is called once per byte value when the backend
+  starts instead of once per character, so it must depend only on its argument.
+- Logger patterns with a `}` inside an attribute's format spec, such as `%(logger:})`, are rejected
+  as an invalid format specifier instead of printing a literal `}`; put the `}` after the attribute.
+- `quill/std/Atomic.h` no longer includes `quill/bundled/fmt/format.h` and
+  `quill/bundled/fmt/std.h`; include them directly if your code relied on that.
+
+### New Features
+
+- Added `LOG_BINARY(logger, data, size)` and `Logger::log_binary()`, which write bytes to the sinks
+  of a logger as they are, e.g. to record a network or sensor feed to a `FileSink` or
+  `RotatingFileSink`. Custom sinks receive the bytes in the new
+  `Sink::write_binary(BinaryRecord const&)`.
+- Added `quill::BinaryWriter`, which writes binary records with `writer.write(data, size)` to a
+  file, a rotating file or custom sinks, and `quill::PcapWriter`, which writes captures that
+  Wireshark and tcpdump can read, each rotated file a self-contained capture. The signal handler
+  skips their loggers by default, through `"__binary__"` in
+  `SignalHandlerOptions::excluded_logger_substrings`.
+- Added `FileSinkConfig::set_binary_record_framing()`, which makes a file sink write the size of
+  each binary record, or its timestamp and size, before its bytes, so that a reader can tell
+  records of different sizes apart.
+- Added `FileSinkConfig::set_file_header()`, which starts every file of a `FileSink` or
+  `RotatingFileSink` with the given bytes, including each file a rotation creates, e.g. a CSV
+  header row or the global header of a pcap file.
+- Added `FrontendOptions::clock_type`, which defaults to `ClockSource` for runtime selection and can
+  name a `UserClockSource` implementation so that the frontend inlines its timestamp reads. The
+  `CsvWriter` constructors take the clock as a last argument, for frontend options with a
+  `clock_type`. ([#1009](https://github.com/odygrd/quill/issues/1009))
+- Added `UserClockSource::timestamp_type()`: a clock that follows real time, such as a PTP or NIC
+  clock, returns `TimestampType::WallClockNanoseconds`, so its records wait for the grace period and
+  are ordered with the other loggers like `ClockSource::system()`. A clock of raw TSC ticks returns
+  `TscTicks`, and the default `EpochNanoseconds` is for simulated or replayed time.
+- Added `std::filesystem::path` overloads of `Frontend::create_sink<TSink>()`,
+  `Frontend::create_or_get_sink<TSink>()` and `Frontend::get_sink()` for file sinks, and of the
+  constructors of `CsvWriter`, `BinaryWriter` and `PcapWriter`, so Windows applications can log to
+  paths with characters outside the active code page.
+  ([#354](https://github.com/odygrd/quill/issues/354))
+- `ConsoleSink` honours the `NO_COLOR` environment variable: with the default
+  `ColourMode::Automatic` it writes no colours when the variable has a value, while
+  `ColourMode::Always` still writes them.
+- Added `quill::MemberwiseCodec<T, &T::a, &T::b>`, which generates a codec from a list of data
+  members.
+- Added `PatternFormatter::format(LogRecord const&)` for custom sinks that format records.
+- Added a `MacroMetadata` constructor that takes the source location and the format string as
+  `std::string_view`, for metadata that an application builds at run time from `std::string`s, e.g.
+  for `Logger::log_statement()`, so that their lengths are not measured again.
+- Added `FileSink::config()`, which returns the `FileSinkConfig` that the sink was created with.
+- `BackendOptions` is an aggregate in every language standard, so C++20 designated initializers
+  such as `BackendOptions{.thread_name = "backend"}` compile.
+- Added `QUILL_VERSION`, `QUILL_VERSION_MAJOR`, `QUILL_VERSION_MINOR` and `QUILL_VERSION_PATCH`.
+- Updated bundled `libfmt` to `v12.2.1`.
+
+### Performance
+
+- Increased backend throughput, in formatting log messages for every sink and in writing to
+  `FileSink`, `JsonFileSink` and `JsonConsoleSink`, including structured logging with named
+  arguments and records from the macro-free logging functions.
+- Faster `PatternFormatter` formatting of the default pattern, of patterns that pad or truncate
+  ASCII attribute values, such as `%(logger:<10.10)`, and of `%(source_location)` with
+  `source_location_path_strip_prefix` or `source_location_remove_relative_paths`.
+- The backend's cost per record grows far less with the number of idle logging threads.
+- Reduced idle backend CPU use, and contention with frontend logger lookups, in applications with
+  many loggers and sinks.
+- Reduced the cost of reading the system and user clocks and of checking string arguments with the
+  default `BackendOptions::check_printable_char`. On x86, the TSC clock calibrates in 10 ms instead
+  of busy-spinning for about 50 ms.
+- Reduced the cost of logging C strings, `std::vector`s of arithmetic values, `std::forward_list`
+  values and `std::bitset`s of more than 64 bits, which the logging thread no longer encodes bit by
+  bit.
+- `DYNAMIC_METRIC()` and `Logger::publish_dynamic_metric()` with an inline label list, such as
+  `{{"method", method}, {"status", "200"}}`, no longer allocate a `std::vector` and a `std::string`
+  for each label on every call.
+- `Logger::flush_log()` and `Frontend::remove_logger_blocking()` return much sooner once the backend
+  has handled the request, as they yield before they sleep. Each used to wait at least the shortest
+  sleep the OS allows, also for every flush that `Logger::set_immediate_flush()` requests.
+- A `ConsoleSink` with colours writes each record in one call instead of four, which on an
+  unbuffered stream such as `stderr` is one system call per record, and on Windows keeps the output
+  of other writers from landing between a colour code and its reset.
+- Growing an unbounded queue no longer stalls the log call that triggers it while the whole new
+  buffer is written, and the unused part of the buffer no longer takes up resident memory.
+- Source files that use `LOG_*` typically compile in roughly 25–33% less time with GCC, Clang and
+  MSVC, with the largest gains in files with few log statements. These statements also generate
+  less code with Clang and with MSVC at `/O2`.
+- Smaller binaries with GCC when `LOG_*` statements with the same argument types, or `METRIC`, are
+  used in many source files, or when one source file logs many combinations of argument types.
+- Reduced the compile time and code size of the source file that starts the backend and creates the
+  sinks, more so with a `RotatingFileSink`.
+- Reduced the latency of logging `std::string`, `std::string_view` and C string arguments of up to
+  64 bytes with GCC and Clang, where the logging thread now copies them without calling `memcpy`.
+- Log statements whose record takes more than 256 bytes of the queue, such as one with a
+  `std::vector<std::string>`, request the record's cache lines before writing it, which lowers their
+  latency, most with the default 128 KiB queue.
+- With C++20, a macro-free call with a string literal format string and no tags, such as
+  `quill::info(logger, "Request {} done", id)`, no longer copies the format string on every call,
+  which brings it close to `LOG_INFO` on the logging thread, and the backend writes these records
+  faster.
+
+### Bug Fixes
+
+- `Frontend::remove_logger_blocking()` and `CsvWriter::close()` return, and the queues of exited
+  threads are freed, while other threads keep logging with advancing timestamps. Both used to wait
+  for every queue to be empty at once, so short-lived threads grew the memory of an application
+  that logs continuously.
+- The backend keeps writing a backlog while new threads start logging. Before, an application that
+  starts a few thousand short-lived logging threads per second could stop writing after a slow sink
+  delayed the backend for a few seconds, with memory growing until it stopped logging.
+- A transient allocation failure on the backend thread is reported through
+  `BackendOptions::error_notifier` and retried, instead of terminating the process, writing a
+  record with duplicated arguments, disabling a sink's filters or truncating `%(mdc)`. An argument
+  of a type using `DeferredFormatCodec` is then no longer formatted from an object that was already
+  destroyed, and a logger removed meanwhile is still released, where
+  `Frontend::remove_logger_blocking()` never returned.
+- `Frontend::create_or_get_sink()` and `Frontend::get_sink()` find a `FileSink` also through a
+  symlink to the file it created, by the name of its file with the date or time suffix of
+  `FileSinkConfig::set_filename_append_option()`, and on Windows by another spelling, such as
+  `app.log.` for `app.log` or, with MinGW, a directory in another case. Before, a second sink could
+  open the same file and truncate it in `'w'` mode.
+- `Frontend::preallocate()` can be called again by a thread that has already logged, e.g. at the
+  start of each job of a thread pool. With an unbounded queue it read memory that the backend
+  thread could be freeing.
+- The signal handler flushes the sinks of an application whose only loggers are those of
+  `CsvWriter`s, so rows not yet flushed are no longer lost on `SIGINT`, `SIGTERM` or a crash.
+- `Backend::stop()` and `ManualBackendWorker::shutdown()` destroy the callables of
+  `BackendOptions`, such as `error_notifier`, and free the memory that the backend grew for MDC
+  fields and dynamic metric labels. A shared library that provides the callables can then be
+  unloaded, and an application that keeps running without the backend no longer holds the memory.
+- `Logger::flush_log()` also flushes the sinks of loggers that wait to be removed.
+- `Logger::flush_log()` and `Frontend::remove_logger_blocking()` return at once when no backend is
+  running: before `Backend::start()`, after `Backend::stop()`, or in a DLL or shared library with
+  its own copy of Quill. Before, they waited forever. The flushes of `set_immediate_flush()` are
+  skipped in the same way, and the records stay queued until a backend starts.
+- `Frontend::remove_logger_blocking()` returns when a backend started later removes the logger, also
+  if the backend that read its request stopped before removing it, e.g. with
+  `BackendOptions::wait_for_queues_to_empty_before_exit = false`. Before, the call waited forever.
+- The backend thread sleeps while records wait for `log_timestamp_ordering_grace_period` instead of
+  using a full core, e.g. while a thread logs at a steady high rate, unless `sleep_duration` is 0.
+- `BackendOptions::sleep_duration = std::chrono::nanoseconds::max()` sleeps until
+  `Backend::notify()` wakes the backend, or for at most 24 hours, instead of busy-spinning.
+- With `BackendOptions::ensure_monotonic_output_timestamps`, the records of a logger with a custom
+  epoch clock, such as the time of a simulation, keep their timestamps when another logger uses
+  wall time, instead of taking the wall time of the other logger's last record.
+- On Windows, a `ConsoleSink` in a process without a console, such as a GUI application or a
+  service, discards its output, unless its standard handle is redirected, e.g. to a file. Before,
+  every record was reported as a failed write, and the C runtime could end the process for an
+  invalid file descriptor.
+- On Windows, a `FileSink` in append mode can write to a pipe or a device, which `WriteFile`
+  rejected with the end-of-file offset that a file on disk takes.
+- On Windows, an unhandled-exception filter installed before `Backend::start()`, such as a crash
+  reporter, runs again after Quill's filter.
+- With the built-in signal handler, a second handled signal on the thread that is already handling
+  one, such as `SIGINT` during `SIGTERM`, no longer stalls the shutdown until the handler timeout,
+  and `SignalHandlerOptions::timeout_seconds = 0` leaves the application's `SIGALRM` handler
+  installed.
+- When `Backend::start()` cannot open its lock file in `/tmp`, outside Windows and Android, e.g.
+  because `/tmp` is read-only or holds a stale lock file of another user, it skips the
+  `BackendOptions::check_backend_singleton_instance` check at once instead of after 200 ms of
+  retries.
+- A `CsvWriter` defined at namespace scope gets the `__csv__` logger name prefix in GCC builds, so
+  the signal handler no longer writes its messages to the CSV file.
+- A `CsvWriter` created with a sink no longer leaves its logger registered when its constructor
+  throws, e.g. for a header larger than a `BoundedBlocking` queue. Closing one `CsvWriter` no longer
+  breaks another one with a different schema that writes to the same file, or one with the same
+  name in another shared library.
+- Builds with assertions enabled no longer abort when the system clock is set between a log call
+  and the backend reading the record, e.g. from 1970 to the current time on a device that starts
+  without a clock.
+- With the TSC clock, timestamps keep following the system clock on hosts where reading it is slow,
+  and drift less between resyncs. On ARM64, a resync sample that an interrupt delays is taken again,
+  where with the 24 MHz counter of e.g. Apple Silicon it could shift timestamps by about 1 ms.
+- With `HugePagesPolicy::Always` or `Try`, a queue of 1 MiB or more no longer requests one huge page
+  too many, so a hugetlb pool sized from the queue capacity is enough.
+- Logging more than 12 C strings in one statement, or a container of them, throws `std::bad_alloc`
+  from the log call when the size cache cannot allocate, instead of calling `std::terminate()`.
+- A `MacroMetadata` that an application builds for `Logger::log_statement()` can have a source
+  location with a Windows drive and no line, such as `"C:\\src\\file.cpp"`. Before,
+  `%(file_name)` read past the end of it.
+- With Clang and `-Wpedantic`, the log macros no longer report
+  `-Wgnu-zero-variadic-macro-arguments` in an application that is built without the compile
+  options of the Quill CMake, Meson or Bazel target.
+- With GCC and `-Wshadow`, a source file that includes `quill/Logger.h` no longer reports shadowed
+  members of `PatternFormatterOptions`, and the Quill headers build without warnings under
+  `-Wsign-conversion` and `-Wextra-semi` in an application that enables them for its own code.
+- A type using `DirectFormatCodec` is formatted once per log statement instead of twice, so a
+  formatter that reads concurrently changing state can no longer log truncated or stale text.
+- Format strings that combine a dynamic width or precision with named arguments, such as
+  `"{:{}} {unit}"`, no longer fail with "argument not found". Arguments beyond the named fields get
+  unique keys in `LogRecord::named_args` and JSON output, so `LOG_INFO(logger, "{_1}", 31, 42)` no
+  longer emits the key `_1` twice.
+- Timestamp patterns with a flagged time specifier such as `%-H` or `%_M` print the current time
+  instead of a stale cached one, `%X` and `%c` are accepted instead of throwing `QuillError`, and
+  `%r` follows the locale instead of always printing `%I:%M:%S %p`, except with MinGW and the legacy
+  MSVCRT, which has no `%r`. Such patterns are formatted with `strftime()` for every timestamp,
+  which `BackendOptions::error_notifier` reports once.
+- Windows builds, including MinGW ones, report a formatting error for a timestamp or file name
+  pattern with a specifier the C runtime does not support, such as `%-H`, instead of terminating
+  the process.
+- A `%s` in the file name pattern of `FileSinkConfig::set_filename_append_option()` gives the epoch
+  seconds with `Timezone::GmtTime` too, where it was shifted by the local UTC offset, and is
+  accepted on Windows.
+- The time at the start of the backend's `error_notifier` messages is `HH:MM:SS` in every locale,
+  where a locale with a long `%X` could add unrelated bytes to it.
+- `%(thread_name)` shows thread names longer than 15 characters in full on macOS, and thread
+  descriptions longer than 256 UTF-16 code units in full on Windows, where they were cut, possibly
+  inside a character. On macOS, a `BackendOptions::thread_name` of 64 bytes or more is truncated to
+  63, as it is to 15 on Linux, instead of leaving the backend thread unnamed, and on NetBSD a `%`
+  in it is no longer read as a printf conversion.
+- On Cygwin, `%(process_id)` shows the id of the process instead of 0.
+- `log_level_from_string()` and the `QUILL_LOG_LEVEL` environment variable accept upper-case
+  names such as `INFO` under a Turkish or Azerbaijani locale, where they threw `QuillError`.
+- In `QUILL_NO_EXCEPTIONS` builds, `Frontend::get_sink()` finds an existing sink whose name is not
+  a valid file path, such as `"tcp://collector:4317"`, instead of aborting.
+- `std::optional<T const>`, a `std::variant` with const alternatives, a `std::variant` passed by
+  `const&` with an alternative whose copy constructor is deleted and that its codec decodes back
+  into its own type, and on Windows a `std::tuple` or `std::variant` holding a wide string can be
+  logged; they failed to compile.
+- A `std::map`, `std::multimap`, `std::set` or `std::multiset` of strings with `std::greater<Key>`,
+  and a `std::unordered_map` or `std::unordered_set` keyed by `std::error_code` with
+  `quill/std/SystemError.h`, can be logged; they failed to compile.
+- `decode_members()` can assign `std::variant` members whose alternatives are not strings, and a
+  `std::variant` member with an alternative that has no formatter compiles with `encode_members()`
+  and `decode_members()` when the type that holds it has a formatter of its own.
+- A type with a `std::initializer_list` constructor, such as `nlohmann::json`, logged through
+  `DeferredFormatCodec` or inside a `std::array` is no longer wrapped in a one-element list on GCC.
+- `FileSink` with `minimum_fsync_interval` performs a skipped fsync once the interval elapses and on
+  the final flush, so the last records are synced, also on a system up for less than the interval.
+  `RotatingFileSink` no longer fsyncs during rotation when fsync is disabled.
+- A missing log directory no longer stalls the backend for 400 ms on every flush while `FileSink`
+  retries opening the file.
+- `FileSinkConfig::set_filename_append_option()` and
+  `RotatingFileSinkConfig::set_rotation_time_daily()` leave the configuration unchanged when they
+  throw, and a `ConsoleSink` whose `ConsoleSinkConfig::set_stream()` name is not `stdout` or
+  `stderr` throws before it creates the directories of a name such as `logs/console`.
+- `RotatingFileSink` keeps rotating after a backup file is deleted or compressed outside Quill,
+  instead of letting the active file grow without limit.
+- `RotatingFileSink` ignores a file named with index zero or a zero-padded index, e.g. `app.0.log`
+  or `app.01.log` next to `app.log`, which stopped rotation in append mode and was deleted by
+  `remove_old_files`. In append mode it no longer takes a directory named like one of its backups,
+  e.g. `app.1.log`, for a backup, which the next rotation renamed.
+- With `RotationNamingScheme::Date` or `DateAndTime` and a file name without an extension, such as
+  `requests`, a `RotatingFileSink` no longer takes `requests.20240102.1` for its backup
+  `requests.1.20240102`. Startup with open mode `'w'` and `remove_old_files` enabled deleted such
+  a file, and in append mode it counted towards `max_backup_files`, so the sink could delete its
+  own backup.
+- With `RotationNamingScheme::Date` or `DateAndTime`, `RotatingFileSink` names the first backup of
+  a file that was opened empty after its first record, like every later backup, instead of after
+  the sink's creation. With `DateAndTime`, a restart within the same second no longer overwrites
+  the previous run's backup.
+- A `RotatingFileSink` retries a rotation that failed, e.g. on a transient rename error or a failing
+  fsync, after one second, instead of for every record or, for a time-based rotation, at the next
+  scheduled rotation.
+- `RotatingFileSink` counts what `FileEventNotifier::after_open` writes to a new file towards
+  `rotation_max_file_size`, so a file after a rotation no longer exceeds the limit by those bytes.
+- A `RotatingFileSink` with `Timezone::LocalTime` throws `QuillError`, as it does with
+  `Timezone::GmtTime`, when the time of its next rotation cannot be represented, e.g. past 2038
+  with a 32-bit `time_t`, instead of using the -1 that `mktime()` returns.
+- In 32-bit builds, a `RotatingFileSink` reads the size of a file of 4 GiB or more correctly. Such a
+  file could read as empty, so `set_rotation_on_creation(true)` skipped its backup and open mode
+  `'w'` then truncated it.
+- `PrometheusSink::register_summary()` and `register_summary_family()` throw `QuillError` for
+  `age_buckets <= 0` or a `max_age` that is not positive or too long for a
+  `std::chrono::steady_clock::duration`, and `linear_buckets()` and `exponential_buckets()` throw it
+  for NaN or infinite arguments. `register_histogram()` and `register_histogram_family()` reject
+  unsorted bucket boundaries before creating any state, so registering again with corrected
+  buckets works.
+- Fixed MSVC named module builds with `QUILL_IMPORT_STD=ON` failing with standard library
+  redefinition errors or internal compiler errors
+  ([#1012](https://github.com/odygrd/quill/issues/1012)).
+- On FreeBSD, DragonFlyBSD and OpenBSD, the Quill headers include `pthread.h` themselves instead of
+  relying on another header to, which fixes a DragonFlyBSD build error with
+  `QUILL_USE_SEQUENTIAL_THREAD_ID`.
+- With `QUILL_USE_SEQUENTIAL_THREAD_ID`, a program that imports the C++20 module links without
+  `QUILL_DEFINE_SEQUENTIAL_THREAD_ID`. On Linux, an executable and a startup-linked shared library
+  that both link the static module can share the counter even with hidden visibility.
+- CMake consumers using MSVCRT-based MinGW no longer link against UCRT through `quill::quill`,
+  avoiding crashes when memory is allocated and freed across incompatible C runtimes.
 
 ## v13.1.0
 

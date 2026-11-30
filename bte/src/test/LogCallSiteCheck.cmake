@@ -1,6 +1,6 @@
 # cmake -DTOOL=<objdump or llvm-objdump> -DOBJECT=<LogCallSites object> [-DEXTRA_ALLOWED=<symbol>] -P <this file>
 # Fails when a logCallSite function reads the counter other than once inline (none when kLogMode 0 leaves it a bare
-# return), or calls or jumps anywhere but LOG's cold paths, logSlow and commitAfterRepeats; or when a logCallSiteOne
+# return), or calls or jumps anywhere but LOG's cold path, submitRecord; or when a logCallSiteOne
 # function, whose record has text or a custom type, reads the counter or makes other than exactly one call
 cmake_minimum_required(VERSION 3.28) # without it, -P runs the script with CMake's old policies and no IN_LIST
 
@@ -19,7 +19,8 @@ endmacro()
 # No name may contain another: a function's header is matched against the names in this order
 set(zeroCallSites logCallSiteLiteral logCallSiteNumbers logCallSiteQuotedArg logCallSitePointer logCallSiteArgs)
 set(oneCallSites logCallSiteOneText logCallSiteOneString logCallSiteOneLone logCallSiteOneCustom logCallSiteOneLlog
-    logCallSiteOneStdString logCallSiteOneWholeString logCallSiteOneCStr)
+    logCallSiteOneStdString logCallSiteOneWholeString logCallSiteOneCStr logCallSiteOneFmtNumbers logCallSiteOneFmtText
+    logCallSiteOneFmtString)
 list(JOIN zeroCallSites "|" zeroPattern)
 list(JOIN oneCallSites "|" onePattern)
 set(sitePattern "${zeroPattern}|${onePattern}")
@@ -33,7 +34,7 @@ foreach (line IN LISTS symbols)
 endforeach()
 objdumpLines(lines -d -r --no-show-raw-insn)
 
-set(allowed "logSlow|commitAfterRepeats")
+set(allowed "submitRecord")
 # The format argument index ARM64 MSVC does not inline
 set(oneCallAllowed "_Format_arg_index@std@@")
 if (EXTRA_ALLOWED)

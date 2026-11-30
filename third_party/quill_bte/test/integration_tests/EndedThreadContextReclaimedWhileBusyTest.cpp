@@ -22,12 +22,9 @@ using namespace quill;
 class CountingSink : public Sink
 {
 public:
-  void write_log(MacroMetadata const*, uint64_t, std::string_view, std::string_view, std::string const&,
-                 std::string_view, LogLevel, std::string_view, std::string_view,
-                 std::vector<std::pair<std::string, std::string>> const*, std::string_view log_message,
-                 std::string_view) override
+  void write_log(LogRecord const& record) override
   {
-    if (log_message.rfind("live", 0) == 0)
+    if (record.log_message.rfind("live", 0) == 0)
     {
       live_lines.fetch_add(1);
     }
@@ -37,7 +34,7 @@ public:
     }
   }
 
-  void flush_sink() override {}
+  void flush_sink(SinkFlushReason) override {}
 
   std::atomic<size_t> live_lines{0};
   std::atomic<size_t> ended_lines{0};

@@ -10,13 +10,13 @@
 #include "quill/core/BoundedSPSCQueue.h"
 #include "quill/core/Common.h"
 #include "quill/core/InlinedVector.h"
+#include "quill/core/QuillError.h"
 #include "quill/core/Spinlock.h"
 #include "quill/core/UnboundedSPSCQueue.h"
 
 #ifndef QUILL_MODULE
   #include <atomic>
   #include <cstdint>
-  #include <cstdlib>
   #include <memory>
   #include <new>
   #include <string>
@@ -40,15 +40,36 @@ namespace detail
 class TransitEventBuffer;
 class BackendWorker;
 class BackendMdcState;
+class ThreadContext;
+struct FrontendOptionsValues;
 
 #if defined(__GNUC__) || defined(__clang__) || defined(__MINGW32__)
   #pragma GCC diagnostic push
   #pragma GCC diagnostic ignored "-Wredundant-decls"
 #endif
 
-/** We forward declare these to avoid including ThreadUtilities.h **/
+/**
+ * Frontend functions defined in quill/backend/ThreadUtilities.h and FrontendDefinitions.h, so that
+ * they and the system headers they need are compiled with the backend instead of in every file
+ * that logs
+ */
 QUILL_NODISCARD QUILL_EXPORT QUILL_ATTRIBUTE_USED extern std::string get_thread_name();
 QUILL_NODISCARD QUILL_EXPORT QUILL_ATTRIBUTE_USED extern uint32_t get_thread_id() noexcept;
+
+/**
+ * Non-template implementation that owns the thread local context. This ensures that when building
+ * with shared libraries, the thread-local context is shared across all shared libraries
+ */
+QUILL_NODISCARD QUILL_EXPORT QUILL_ATTRIBUTE_USED extern ThreadContext* get_scoped_thread_context_impl(
+  FrontendOptionsValues const& frontend_options);
+
+/**
+ * The flags of LoggerBase, defined once with get_scoped_thread_context_impl(). With MinGW,
+ * QUILL_EXPORT is only visibility("default"), which DLLs ignore, so an inline function's static
+ * would be a copy per module; this gives one copy, as MSVC's dllexport/dllimport already did.
+ */
+QUILL_NODISCARD QUILL_EXPORT QUILL_ATTRIBUTE_USED extern bool& backend_thread_flag() noexcept;
+QUILL_NODISCARD QUILL_EXPORT QUILL_ATTRIBUTE_USED extern std::atomic<bool>& backend_running_flag() noexcept;
 
 #if defined(__GNUC__) || defined(__clang__) || defined(__MINGW32__)
   #pragma GCC diagnostic pop
@@ -69,17 +90,19 @@ private:
 public:
   /***/
   ThreadContext(QueueType queue_type, size_t initial_queue_capacity,
-                QUILL_MAYBE_UNUSED size_t unbounded_queue_max_capacity, HugePagesPolicy huge_pages_policy)
+                QUILL_MAYBE_UNUSED size_t unbounded_queue_max_capacity, HugePagesPolicy huge_pages_policy,
+                bool prefault_queue = true)
     : _queue_type(queue_type)
   {
     if (has_unbounded_queue_type())
     {
       new (&_spsc_queue_union.unbounded_spsc_queue)
-        UnboundedSPSCQueue{initial_queue_capacity, unbounded_queue_max_capacity, huge_pages_policy};
+        UnboundedSPSCQueue{initial_queue_capacity, unbounded_queue_max_capacity, huge_pages_policy, prefault_queue};
     }
     else if (has_bounded_queue_type())
     {
-      new (&_spsc_queue_union.bounded_spsc_queue) BoundedSPSCQueue{initial_queue_capacity, huge_pages_policy};
+      new (&_spsc_queue_union.bounded_spsc_queue) BoundedSPSCQueue{
+        initial_queue_capacity, huge_pages_policy, BoundedSPSCQueue::default_reader_store_percent, prefault_queue};
     }
   }
 
@@ -182,6 +205,12 @@ public:
   /***/
   QUILL_NODISCARD std::string_view thread_name() const noexcept { return _thread_name; }
 
+  /**
+   * Backend thread only: what BackendOptions::compact_decoder keeps for this queue, nullptr at
+   * first. BackendOptions::compact_queue_end ends it before the context is pooled or the backend stops
+   */
+  QUILL_NODISCARD void*& compact_queue_state() noexcept { return _compact_queue_state; }
+
   /***/
   void mark_invalid() noexcept
   {
@@ -201,6 +230,7 @@ public:
     _thread_id = std::to_string(get_thread_id());
     _thread_name = get_thread_name();
     _conditional_arg_size_cache.clear();
+    _last_event_larger_than_queue = false;
     _valid.store(true, std::memory_order_relaxed);
   }
 
@@ -226,19 +256,115 @@ public:
     return _failure_counter.exchange(0, std::memory_order_relaxed);
   }
 
+  /**
+   * Called by the frontend when an unbounded queue could not reserve `event_size` bytes.
+   * A queue that cannot grow, e.g. when out of memory, keeps using its current node, and an event
+   * larger than that node can never be written to it, however long the caller waits or retries.
+   * Such an event is dropped and counted here, separately from the failure counter.
+   * @return true if the event cannot fit and was counted as dropped
+   */
+  QUILL_NODISCARD QUILL_ATTRIBUTE_COLD bool drop_event_if_larger_than_queue(size_t event_size, size_t queue_capacity) noexcept
+  {
+    _last_event_larger_than_queue = event_size > queue_capacity;
+
+    if (_last_event_larger_than_queue)
+    {
+      _oversized_drop_counter.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    return _last_event_larger_than_queue;
+  }
+
+  /**
+   * Frontend only.
+   * @return whether the last event that failed to reserve space in an unbounded queue was
+   * dropped by drop_event_if_larger_than_queue()
+   */
+  QUILL_NODISCARD bool last_event_larger_than_queue() const noexcept
+  {
+    return _last_event_larger_than_queue;
+  }
+
+  /***/
+  QUILL_NODISCARD QUILL_ATTRIBUTE_HOT size_t get_and_reset_oversized_drop_counter() noexcept
+  {
+    if (QUILL_LIKELY(_oversized_drop_counter.load(std::memory_order_relaxed) == 0))
+    {
+      return 0;
+    }
+    return _oversized_drop_counter.exchange(0, std::memory_order_relaxed);
+  }
+
 private:
   friend class detail::BackendWorker;
 
   SpscQueueUnion _spsc_queue_union;            /**< queue for this thread */
   SizeCacheVector _conditional_arg_size_cache; /**< cache for storing sizes needed for specific operations, such as when calling `strn` functions or when a loop is required e.g. caching the size of a type */
-  std::string _thread_id = std::to_string(get_thread_id());  /**< cached thread pid */
+  std::string _thread_id = std::to_string(get_thread_id());  /**< cached thread id */
   std::string _thread_name = get_thread_name();              /**< cached thread name */
   std::shared_ptr<TransitEventBuffer> _transit_event_buffer; /**< backend thread buffer. this could be unique_ptr but it is shared_ptr because of the forward declaration */
   std::shared_ptr<BackendMdcState> _backend_mdc_state; /**< backend-owned MDC state. shared_ptr keeps the forward declaration lightweight */
   uint64_t _timestamp_ordering_grace_deadline{0}; /**< backend-owned deadline for the current queue head */
+  void* _compact_queue_state{nullptr}; /**< backend-owned, see compact_queue_state() */
+  size_t _logger_removal_target{0}; /**< backend-owned, see BackendWorker::_start_logger_removal() */
   QueueType _queue_type;
+  bool _last_event_larger_than_queue{false}; /**< frontend only, see drop_event_if_larger_than_queue() */
   std::atomic<bool> _valid{true}; /**< is this context valid, set by the frontend, read by the backend thread */
   alignas(QUILL_CACHE_LINE_ALIGNED) std::atomic<size_t> _failure_counter{0};
+  std::atomic<size_t> _oversized_drop_counter{0}; /**< events dropped as larger than a queue that could not grow */
+};
+
+/**
+ * The FrontendOptions values of a thread queue or a logger. They must be the same throughout the
+ * application, because each thread owns one queue, created with the options of its first use.
+ * clock_type is not compared: it is a type, and each logger reads its own clock.
+ */
+struct FrontendOptionsValues
+{
+  template <typename TFrontendOptions>
+  QUILL_NODISCARD static constexpr FrontendOptionsValues of() noexcept
+  {
+    return FrontendOptionsValues{TFrontendOptions::initial_queue_capacity,
+                                 TFrontendOptions::unbounded_queue_max_capacity,
+                                 TFrontendOptions::blocking_queue_retry_interval_ns,
+                                 TFrontendOptions::queue_type,
+                                 TFrontendOptions::huge_pages_policy,
+                                 TFrontendOptions::enable_immediate_flush};
+  }
+
+  QUILL_NODISCARD bool operator==(FrontendOptionsValues const& other) const noexcept
+  {
+    return (initial_queue_capacity == other.initial_queue_capacity) &&
+      (unbounded_queue_max_capacity == other.unbounded_queue_max_capacity) &&
+      (blocking_queue_retry_interval_ns == other.blocking_queue_retry_interval_ns) &&
+      (queue_type == other.queue_type) && (huge_pages_policy == other.huge_pages_policy) &&
+      (enable_immediate_flush == other.enable_immediate_flush);
+  }
+
+  /**
+   * Whether a logger with these options can write to a queue made with the other ones. The
+   * capacities only size a thread's queue when it is made, so they may differ from thread to thread.
+   */
+  QUILL_NODISCARD bool can_share_queues_with(FrontendOptionsValues const& other) const noexcept
+  {
+    return (blocking_queue_retry_interval_ns == other.blocking_queue_retry_interval_ns) &&
+      (queue_type == other.queue_type) && (huge_pages_policy == other.huge_pages_policy) &&
+      (enable_immediate_flush == other.enable_immediate_flush);
+  }
+
+  size_t initial_queue_capacity;
+  size_t unbounded_queue_max_capacity;
+  uint32_t blocking_queue_retry_interval_ns;
+  QueueType queue_type;
+  HugePagesPolicy huge_pages_policy;
+  bool enable_immediate_flush;
+  /**
+   * False leaves the pages of a queue that a thread makes for itself to fault in as they are
+   * written, so that the thread's first log does not wait for all of them. Not compared: it only
+   * concerns the thread that makes the queue. A context the backend makes ahead of time is always
+   * pre-faulted.
+   */
+  bool prefault_queue{true};
 };
 
 class ThreadContextManager
@@ -300,17 +426,12 @@ public:
   /**
    * Takes a pooled context for the calling thread's first log, or allocates one when none is pooled
    */
-  QUILL_NODISCARD std::shared_ptr<ThreadContext> acquire_thread_context(
-    QueueType queue_type, size_t initial_queue_capacity, size_t unbounded_queue_max_capacity,
-    HugePagesPolicy huge_pages_policy)
+  QUILL_NODISCARD std::shared_ptr<ThreadContext> acquire_thread_context(FrontendOptionsValues const& frontend_options)
   {
     std::shared_ptr<ThreadContext> thread_context;
     {
       LockGuard const lock{_spinlock};
-      _pool_queue_type = queue_type;
-      _pool_initial_queue_capacity = initial_queue_capacity;
-      _pool_unbounded_queue_max_capacity = unbounded_queue_max_capacity;
-      _pool_huge_pages_policy = huge_pages_policy;
+      _pool_frontend_options = frontend_options;
 
       if (!_pooled_thread_contexts.empty())
       {
@@ -328,8 +449,10 @@ public:
       return thread_context;
     }
 
-    return std::make_shared<ThreadContext>(queue_type, initial_queue_capacity,
-                                           unbounded_queue_max_capacity, huge_pages_policy);
+    return std::make_shared<ThreadContext>(
+      frontend_options.queue_type, frontend_options.initial_queue_capacity,
+      frontend_options.unbounded_queue_max_capacity, frontend_options.huge_pages_policy,
+      frontend_options.prefault_queue);
   }
 
   /**
@@ -343,10 +466,7 @@ public:
       return;
     }
 
-    QueueType queue_type;
-    size_t initial_queue_capacity;
-    size_t unbounded_queue_max_capacity;
-    HugePagesPolicy huge_pages_policy;
+    FrontendOptionsValues frontend_options{};
     {
       LockGuard const lock{_spinlock};
       if ((max_pooled_thread_contexts == 0) || !_pooled_thread_contexts.empty())
@@ -354,20 +474,20 @@ public:
         return;
       }
 
-      queue_type = _pool_queue_type;
-      initial_queue_capacity = _pool_initial_queue_capacity;
-      unbounded_queue_max_capacity = _pool_unbounded_queue_max_capacity;
-      huge_pages_policy = _pool_huge_pages_policy;
+      frontend_options = _pool_frontend_options;
     }
 
     // Built outside the lock: the queue is large and zero-filled on construction
     auto thread_context = std::make_shared<ThreadContext>(
-      queue_type, initial_queue_capacity, unbounded_queue_max_capacity, huge_pages_policy);
+      frontend_options.queue_type, frontend_options.initial_queue_capacity,
+      frontend_options.unbounded_queue_max_capacity, frontend_options.huge_pages_policy);
 
     // Recycled contexts may have filled the pool meanwhile; the spare is then freed after the lock
     LockGuard const lock{_spinlock};
     if (_pooled_thread_contexts.size() < max_pooled_thread_contexts)
     {
+      // Room for the whole pool, so that recycling a context never allocates
+      _pooled_thread_contexts.reserve(max_pooled_thread_contexts);
       _pooled_thread_contexts.push_back(std::move(thread_context));
     }
   }
@@ -404,6 +524,12 @@ public:
     return _invalid_thread_context_count.load(std::memory_order_relaxed) != 0;
   }
 
+  /** @return whether a thread context was added, without clearing the flag */
+  QUILL_NODISCARD bool has_new_thread_context() const noexcept
+  {
+    return _new_thread_context_flag.load(std::memory_order_relaxed);
+  }
+
   /***/
   QUILL_NODISCARD QUILL_ATTRIBUTE_HOT bool new_thread_context_flag() noexcept
   {
@@ -411,7 +537,7 @@ public:
     if (_new_thread_context_flag.load(std::memory_order_relaxed))
     {
       // if the variable was updated to true, set it to false,
-      // There should not be any race condition here as this is the only place _changed is set to
+      // There should not be any race condition here as this is the only place the flag is set to
       // false, and we will return true anyway
       _new_thread_context_flag.store(false, std::memory_order_relaxed);
       return true;
@@ -425,8 +551,10 @@ public:
   void remove_shared_invalidated_thread_context(ThreadContext const* thread_context,
                                                 size_t max_pooled_thread_contexts = 0)
   {
-    // Declared before the lock, so a context beyond the pool's limit is freed after it is released
-    std::shared_ptr<ThreadContext> removed;
+    // Usually the last owner: destroy it after releasing the lock, because unmapping its queue and
+    // transit buffer would otherwise stall threads registering their first log call.
+    std::shared_ptr<ThreadContext> removed_thread_context;
+
     LockGuard const lock{_spinlock};
 
     // We could use std::find_if, but since this header is included in Logger.h, which is essential
@@ -444,38 +572,39 @@ public:
 
     QUILL_ASSERT(thread_context_it != _thread_contexts.end(),
                  "Attempting to remove a non-existent thread context in "
-                 "ThreadContextManager::unregister_thread_context()");
+                 "ThreadContextManager::remove_shared_invalidated_thread_context()");
 
     QUILL_ASSERT(!thread_context_it->get()->is_valid(),
                  "Attempting to remove a valid thread context in "
-                 "ThreadContextManager::unregister_thread_context()");
+                 "ThreadContextManager::remove_shared_invalidated_thread_context()");
 
-    QUILL_ASSERT(thread_context->has_unbounded_queue_type() || thread_context->has_bounded_queue_type(),
-                 "Invalid queue type in ThreadContextManager::unregister_thread_context()");
+    QUILL_ASSERT(
+      thread_context->has_unbounded_queue_type() || thread_context->has_bounded_queue_type(),
+      "Invalid queue type in ThreadContextManager::remove_shared_invalidated_thread_context()");
 
     if (thread_context->has_unbounded_queue_type())
     {
       QUILL_ASSERT(thread_context->get_spsc_queue_union().unbounded_spsc_queue.empty(),
                    "Attempting to remove a thread context with a non-empty unbounded queue in "
-                   "ThreadContextManager::unregister_thread_context()");
+                   "ThreadContextManager::remove_shared_invalidated_thread_context()");
     }
     else if (thread_context->has_bounded_queue_type())
     {
       QUILL_ASSERT(thread_context->get_spsc_queue_union().bounded_spsc_queue.empty(),
                    "Attempting to remove a thread context with a non-empty bounded queue in "
-                   "ThreadContextManager::unregister_thread_context()");
+                   "ThreadContextManager::remove_shared_invalidated_thread_context()");
     }
 
-    removed = std::move(*thread_context_it);
+    removed_thread_context = static_cast<std::shared_ptr<ThreadContext>&&>(*thread_context_it);
     _thread_contexts.erase(thread_context_it);
 
-    // Decrement the counter since we found something to
+    // Decrement the counter since we removed an invalidated context
     QUILL_ASSERT(_invalid_thread_context_count.load(std::memory_order_relaxed) != 0,
                  "_invalid_thread_context_count underflow in "
-                 "ThreadContextManager::unregister_thread_context()");
+                 "ThreadContextManager::remove_shared_invalidated_thread_context()");
     _invalid_thread_context_count.fetch_sub(1, std::memory_order_relaxed);
 
-    if (_has_grown_queue(*removed))
+    if (_has_grown_queue(*removed_thread_context))
     {
       // Freed, so new threads start small; the backend makes a spare of the initial size if none is left
       if (_pooled_thread_contexts.empty())
@@ -485,11 +614,54 @@ public:
     }
     else if (_pooled_thread_contexts.size() < max_pooled_thread_contexts)
     {
-      _pooled_thread_contexts.push_back(std::move(removed));
+      // The context is already removed, so a pool that cannot grow only means it is freed instead
+      QUILL_TRY
+      {
+        _pooled_thread_contexts.push_back(static_cast<std::shared_ptr<ThreadContext>&&>(removed_thread_context));
+      }
+#if !defined(QUILL_NO_EXCEPTIONS)
+      QUILL_CATCH_ALL() {}
+#endif
     }
   }
 
+  /**
+   * Selects the application's FrontendOptions on first use, or checks them against that choice.
+   * Matching and claiming happen in one step so two threads cannot select different options.
+   * The first claim stands even if the queue or logger it was made for then fails to be created:
+   * mixing FrontendOptions is unsupported, so this only rejects a later, different choice.
+   * @param for_queue the options a thread's queue is made with, whose capacities may differ
+   * @return false if `frontend_options` differ from the FrontendOptions already in use
+   */
+  QUILL_NODISCARD bool claim_frontend_options(FrontendOptionsValues const& frontend_options,
+                                              bool for_queue = false) noexcept
+  {
+    // The options never change once claimed, so every later check reads them without the lock
+    if (QUILL_LIKELY(_frontend_options_set.load(std::memory_order_acquire)))
+    {
+      return _matches_frontend_options(frontend_options, for_queue);
+    }
+
+    LockGuard const lock{_spinlock};
+
+    if (!_frontend_options_set.load(std::memory_order_relaxed))
+    {
+      _frontend_options = frontend_options;
+      _frontend_options_set.store(true, std::memory_order_release);
+      return true;
+    }
+
+    return _matches_frontend_options(frontend_options, for_queue);
+  }
+
 private:
+  /***/
+  QUILL_NODISCARD bool _matches_frontend_options(FrontendOptionsValues const& frontend_options, bool for_queue) const noexcept
+  {
+    return for_queue ? _frontend_options.can_share_queues_with(frontend_options)
+                     : (_frontend_options == frontend_options);
+  }
+
   /**
    * True when an unbounded queue grew past the capacity new threads start with
    */
@@ -497,24 +669,44 @@ private:
   {
     return thread_context.has_unbounded_queue_type() &&
       (thread_context.get_spsc_queue_union().unbounded_spsc_queue.capacity() >
-       next_power_of_two(_pool_initial_queue_capacity));
+       next_power_of_two(_pool_frontend_options.initial_queue_capacity));
   }
 
-  ThreadContextManager() = default;
+  ThreadContextManager()
+  {
+    // A list that grows allocates under the lock, which the threads registering then wait for
+    constexpr size_t initial_thread_contexts_capacity{64};
+    _thread_contexts.reserve(initial_thread_contexts_capacity);
+  }
+
   ~ThreadContextManager() = default;
 
 private:
   std::vector<std::shared_ptr<ThreadContext>> _thread_contexts; /**< The registered contexts */
   std::vector<std::shared_ptr<ThreadContext>> _pooled_thread_contexts; /**< For new threads */
-  QueueType _pool_queue_type{QueueType::UnboundedBlocking}; /**< Last acquired context's options */
-  size_t _pool_initial_queue_capacity{0};
-  size_t _pool_unbounded_queue_max_capacity{0};
-  HugePagesPolicy _pool_huge_pages_policy{HugePagesPolicy::Never};
+  FrontendOptionsValues _pool_frontend_options{}; /**< Last acquired context's options */
+  FrontendOptionsValues _frontend_options{}; /**< Claimed by the first queue or logger */
   Spinlock _spinlock; /**< Protect access when register contexts or removing contexts */
+  std::atomic<bool> _frontend_options_set{false}; /**< _frontend_options is immutable once this is set */
   std::atomic<bool> _new_thread_context_flag{false};
   std::atomic<bool> _spare_thread_context_wanted{false};
   std::atomic<uint32_t> _invalid_thread_context_count{0};
 };
+
+/**
+ * Every user of a thread's queue reads it as the queue type of its own FrontendOptions.
+ * @param for_queue the options a thread's queue is made with, whose capacities may differ
+ * @throws QuillError if `frontend_options` differ from the ones the application already uses
+ */
+inline void check_frontend_options(FrontendOptionsValues const& frontend_options, bool for_queue = false)
+{
+  if (QUILL_UNLIKELY(!ThreadContextManager::instance().claim_frontend_options(frontend_options, for_queue)))
+  {
+    QUILL_THROW(
+      QuillError{"FrontendOptions differ from the ones used by the rest of the application. "
+                 "Use one FrontendOptions specialization throughout the application."});
+  }
+}
 
 /**
  * The calling thread's context as the frontend caches it, and whether the thread already released
@@ -526,93 +718,6 @@ struct FrontendThreadState
   static inline QUILL_THREAD_LOCAL bool released = false;
 };
 
-class ScopedThreadContext
-{
-public:
-  /***/
-  ScopedThreadContext(QueueType queue_type, size_t initial_queue_capacity,
-                      size_t unbounded_queue_max_capacity, HugePagesPolicy huge_pages_policy)
-    : _thread_context(ThreadContextManager::instance().acquire_thread_context(
-        queue_type, initial_queue_capacity, unbounded_queue_max_capacity, huge_pages_policy))
-  {
-#if defined(QUILL_ENABLE_ASSERTIONS) || !defined(NDEBUG)
-    // Thread-local flag to track if an instance has been created for this thread.
-    // This ensures that get_local_thread_context() is not called with different template arguments
-    // when using custom FrontendOptions. Having multiple thread contexts in a single thread is fine
-    // and functional but goes against the design principle of maintaining a single thread context
-    // per thread.
-    thread_local bool thread_local_instance_created = false;
-
-    QUILL_ASSERT(!thread_local_instance_created,
-                 R"(ScopedThreadContext can only be instantiated once per thread. It appears you may be combining default FrontendOptions with custom FrontendOptions. Ensure only one set of FrontendOptions is used to maintain a single thread context per thread.)");
-
-    thread_local_instance_created = true;
-#endif
-
-    ThreadContextManager::instance().register_thread_context(_thread_context);
-  }
-
-  /***/
-  ScopedThreadContext(ScopedThreadContext const&) = delete;
-  ScopedThreadContext& operator=(ScopedThreadContext const&) = delete;
-
-  /***/
-  ~ScopedThreadContext() noexcept
-  {
-    // Once invalid the context may be freed or pooled for another thread, so this one stops using it
-    FrontendThreadState::thread_context = nullptr;
-    FrontendThreadState::released = true;
-
-    // This destructor will get called when the thread that created this wrapper stops
-    // we will only invalidate the thread context
-    // The backend thread will empty an invalidated ThreadContext and then remove_file it from
-    // the ThreadContextCollection
-    // There is only exception for the thread who owns the ThreadContextCollection the
-    // main thread. The thread context of the main thread can get deleted before getting invalidated
-    // Count retirement before publishing invalidity: the backend may remove it immediately.
-    // A quill::GlobalState may have destroyed the manager already; destroy_instance waits for us.
-    ThreadContextManager::retiring_threads().fetch_add(1);
-    if (ThreadContextManager* manager = ThreadContextManager::instance_ptr().load())
-    {
-      manager->add_invalid_thread_context();
-    }
-    ThreadContextManager::retiring_threads().fetch_sub(1);
-    _thread_context->mark_invalid();
-  }
-
-  /***/
-  QUILL_NODISCARD QUILL_ATTRIBUTE_HOT ThreadContext* get_thread_context() const noexcept
-  {
-    QUILL_ASSERT(_thread_context,
-                 "_thread_context cannot be null in ScopedThreadContext::get_thread_context()");
-    return _thread_context.get();
-  }
-
-private:
-  /**<
-   * This could be unique_ptr but the thread context of main thread that owns
-   * ThreadContextCollection can be destructed last even after the logger singleton destruction
-   * so we use shared_ptr */
-  std::shared_ptr<ThreadContext> _thread_context;
-};
-
-/**
- * Non-template implementation that owns the thread local context. This ensures that when building
- * with shared libraries, the thread-local context is shared accross all shared libraries
- */
-QUILL_NODISCARD QUILL_ATTRIBUTE_HOT QUILL_EXPORT
-#ifndef QUILL_MODULE
-  inline
-#endif
-  ThreadContext* get_scoped_thread_context_impl(QueueType queue_type, size_t initial_queue_capacity,
-                                                size_t unbounded_queue_max_capacity, HugePagesPolicy huge_pages_policy)
-{
-  thread_local ScopedThreadContext scoped_thread_context{
-    queue_type, initial_queue_capacity, unbounded_queue_max_capacity, huge_pages_policy};
-
-  return scoped_thread_context.get_thread_context();
-}
-
 /***/
 template <typename TFrontendOptions>
 QUILL_NODISCARD QUILL_ATTRIBUTE_HOT ThreadContext* get_local_thread_context()
@@ -621,9 +726,26 @@ QUILL_NODISCARD QUILL_ATTRIBUTE_HOT ThreadContext* get_local_thread_context()
                 "FrontendOptions::unbounded_queue_max_capacity must be greater than or equal to "
                 "FrontendOptions::initial_queue_capacity");
 
-  return get_scoped_thread_context_impl(
-    TFrontendOptions::queue_type, TFrontendOptions::initial_queue_capacity,
-    TFrontendOptions::unbounded_queue_max_capacity, TFrontendOptions::huge_pages_policy);
+  constexpr FrontendOptionsValues frontend_options = FrontendOptionsValues::of<TFrontendOptions>();
+  return get_scoped_thread_context_impl(frontend_options);
+}
+
+/**
+ * Like get_local_thread_context(), for cold callers such as Frontend::preallocate() that may run
+ * after this thread's queue was created with other FrontendOptions.
+ * @throws QuillError if TFrontendOptions differ from the ones the application already uses
+ */
+template <typename TFrontendOptions>
+QUILL_NODISCARD QUILL_ATTRIBUTE_COLD ThreadContext* get_checked_local_thread_context()
+{
+  // A successful claim lasts for the process lifetime, including backend restarts.
+  static bool const checked = []
+  {
+    check_frontend_options(FrontendOptionsValues::of<TFrontendOptions>());
+    return true;
+  }();
+  (void)checked;
+  return get_local_thread_context<TFrontendOptions>();
 }
 
 #if defined(_WIN32) && defined(_MSC_VER) && !defined(__GNUC__)

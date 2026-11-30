@@ -9,7 +9,7 @@ option(QUILL_NO_EXCEPTIONS "Enable this option to build without exception handli
 
 option(QUILL_NO_THREAD_NAME_SUPPORT "Enable this option to disable features that require thread name retrieval, ensuring compatibility with older Windows versions (e.g., Windows Server 2012/2016) and Android." OFF)
 
-option(QUILL_USE_SEQUENTIAL_THREAD_ID "Enable this option to use a sequential counter for thread IDs instead of OS-assigned thread IDs. Requires defining QUILL_DEFINE_SEQUENTIAL_THREAD_ID (from quill/Utility.h) in exactly one translation unit." OFF)
+option(QUILL_USE_SEQUENTIAL_THREAD_ID "Enable this option to use a sequential counter for thread IDs instead of OS-assigned thread IDs. Requires defining QUILL_DEFINE_SEQUENTIAL_THREAD_ID (from quill/Utility.h) in exactly one translation unit, except with the C++20 module, which defines it." OFF)
 
 option(QUILL_DISABLE_NON_PREFIXED_MACROS "Enable this option to disable non-prefixed `LOG_*` macros, keeping only the `QUILL_LOG_*` macros to avoid conflicts with other logging libraries." OFF)
 
@@ -85,8 +85,9 @@ endif ()
 # Compiler config
 #---------------------------------------------------------------------------------------
 if (NOT CMAKE_CXX_STANDARD)
-    # If CMAKE_CXX_STANDARD is not set, configure it to 17 by default
-    set(CMAKE_CXX_STANDARD 17)
+    # If CMAKE_CXX_STANDARD is not set, build Quill's own targets as C++20. C++17 is still supported:
+    # set CMAKE_CXX_STANDARD to 17 to use it
+    set(CMAKE_CXX_STANDARD 20)
     set(CMAKE_CXX_STANDARD_REQUIRED ON)
 elseif (CMAKE_CXX_STANDARD LESS 17)
     # If CMAKE_CXX_STANDARD is set but less than 17, issue a fatal error
@@ -108,8 +109,8 @@ if (QUILL_BUILD_TESTS)
             message(WARNING "Valgrind not found")
         endif ()
 
-        # set valgrind params
-        set(MEMORYCHECK_COMMAND_OPTIONS "--tool=memcheck --leak-check=full --leak-resolution=med --show-leak-kinds=all --track-origins=yes --vgdb=no --fair-sched=yes")
+        # Keep test executables' replacement new/delete active for allocation-failure injection.
+        set(MEMORYCHECK_COMMAND_OPTIONS "--tool=memcheck --soname-synonyms=somalloc=nouserintercepts --leak-check=full --leak-resolution=med --show-leak-kinds=all --track-origins=yes --vgdb=no --fair-sched=yes")
 
         # add memcheck test action to ctest
         include(CTest)
@@ -156,9 +157,10 @@ if (QUILL_NO_EXCEPTIONS AND CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     string(REPLACE "/EHsc" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
 endif ()
 
-# address sanitizer flags
+# address and undefined behaviour sanitizer flags. A finding of either ends the program with an
+# error: the undefined behaviour sanitizer reports and carries on by default, which a test passes
 if (QUILL_SANITIZE_ADDRESS)
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fsanitize=address,undefined -fno-omit-frame-pointer -g")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -g")
 endif ()
 
 # thread sanitizer flags
@@ -208,7 +210,12 @@ set(HEADER_FILES
         include/quill/backend/BackendWorker.h
         include/quill/backend/BackendWorkerLock.h
         include/quill/backend/BacktraceStorage.h
+        include/quill/backend/FrontendDefinitions.h
         include/quill/backend/ManualBackendWorker.h
+        include/quill/backend/MessageArena.h
+        include/quill/backend/NamedArgsFormat.h
+        include/quill/backend/NamedArgsTemplate.h
+        include/quill/backend/NamedArgsTemplateCache.h
         include/quill/backend/PatternFormatter.h
         include/quill/backend/RdtscClock.h
         include/quill/backend/SignalHandler.h
@@ -235,7 +242,9 @@ set(HEADER_FILES
 
         include/quill/core/Attributes.h
         include/quill/core/BoundedSPSCQueue.h
+        include/quill/core/BufferUtilities.h
         include/quill/core/ChronoTimeUtils.h
+        include/quill/core/ClockSource.h
         include/quill/core/Common.h
         include/quill/core/DynamicFormatArgStore.h
         include/quill/core/Codec.h
@@ -265,9 +274,12 @@ set(HEADER_FILES
         include/quill/filters/Filter.h
 
         include/quill/sinks/AndroidSink.h
+        include/quill/sinks/BinaryRecord.h
         include/quill/sinks/ConsoleSink.h
         include/quill/sinks/FileSink.h
         include/quill/sinks/JsonSink.h
+        include/quill/sinks/LogRecord.h
+        include/quill/sinks/MetricRecord.h
         include/quill/sinks/NullSink.h
         include/quill/sinks/metrics/PrometheusSink.h
         include/quill/sinks/RotatingFileSink.h
@@ -302,6 +314,7 @@ set(HEADER_FILES
         include/quill/Backend.h
         include/quill/BackendTscClock.h
         include/quill/BinaryDataDeferredFormatCodec.h
+        include/quill/BinaryWriter.h
         include/quill/CsvWriter.h
         include/quill/DeferredFormatCodec.h
         include/quill/DirectFormatCodec.h
@@ -311,6 +324,8 @@ set(HEADER_FILES
         include/quill/LogFunctions.h
         include/quill/Logger.h
         include/quill/LogMacros.h
+        include/quill/MemberwiseCodec.h
+        include/quill/PcapWriter.h
         include/quill/SimpleSetup.h
         include/quill/StopWatch.h
         include/quill/StringRef.h
@@ -360,12 +375,8 @@ if (CMAKE_VERSION VERSION_GREATER_EQUAL 3.19)
 endif ()
 
 # Link dependencies
+# Let the toolchain select the C runtime; mixing MinGW's MSVCRT and UCRT is unsafe.
 target_link_libraries(${TARGET_NAME} INTERFACE Threads::Threads)
-
-if (MINGW)
-    # strftime requires this when using MinGw to correctly format the time ..
-    target_link_libraries(${TARGET_NAME} INTERFACE ucrtbase)
-endif ()
 
 if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9.0)
     target_link_libraries(${TARGET_NAME} INTERFACE stdc++fs)

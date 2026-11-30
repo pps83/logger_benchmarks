@@ -84,8 +84,8 @@ QUILL_END_EXPORT
  * 1. Copying the raw binary data to the log queue on the hot path (critical section)
  * 2. Deferring the actual formatting to the backend thread (non-critical section)
  *
- * Since the library always writes to human-readable log files, binary data must be formatted
- * appropriately in the formatter implementation :
+ * This codec writes the binary data as text, so the formatter must format it. To write the bytes
+ * themselves, use LOG_BINARY, BinaryWriter or PcapWriter instead. The formatter can:
  *
  * 1. Parse the binary data into a meaningful text representation
  *    (e.g., decode a protocol message into its fields)
@@ -134,12 +134,12 @@ struct BinaryDataDeferredFormatCodec
   static_assert(std::is_same_v<BinaryData<typename T::ValueType>, T>,
                 "BinaryDataDeferredFormatCodec can only be used with BinaryData");
 
-  static size_t compute_encoded_size(detail::SizeCacheVector&, T const& arg)
+  static size_t compute_encoded_size(SizeCacheVector&, T const& arg)
   {
     return sizeof(uint32_t) + arg._size;
   }
 
-  static void encode(std::byte*& buffer, detail::SizeCacheVector const&, uint32_t&, T const& arg)
+  static void encode(std::byte*& buffer, SizeCacheVector const&, uint32_t&, T const& arg)
   {
     std::byte* buf_ptr = buffer;
 

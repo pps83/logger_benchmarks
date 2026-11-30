@@ -94,13 +94,13 @@ TEST_F(LogCrashTest, CountOfTheCrashingThread)
     EXPECT_EXIT(
     {
         logFillers();
-        LOG("LOG_CRASH_MARKER_REPEAT");
-        LOG("LOG_CRASH_MARKER_REPEAT");
+        for (int i = 0; i < 3; ++i)
+            LOG("LOG_CRASH_MARKER_REPEAT");
         abort();
     },
     [](int) { return true; },
     "");
-    EXPECT_TRUE(logFileContains("repeated 1 time: LOG_CRASH_MARKER_REPEAT"));
+    EXPECT_TRUE(logFileContains("repeated 2 times: LOG_CRASH_MARKER_REPEAT"));
 }
 
 static void crashOnMarker(uint32_t, std::string_view, std::string_view message)

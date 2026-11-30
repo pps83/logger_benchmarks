@@ -1,4 +1,5 @@
 #include "format.h"
+#include "SyncLog.h"
 #include "UninitializedMemoryHacks.h"
 #include <assert.h>
 #include <stdarg.h>
@@ -9,15 +10,12 @@
 
 #undef fmtStr
 #undef fmtStrAppend
-#undef throw_runtime_error
 
 bool debuggerPresent();
 
-NORETURN void throw_runtime_error(const char* fmt, ...)
+NORETURN void throwRuntimeErrorMessage(const std::string& message)
 {
-    std::string ret;
-    APPEND_FORMAT(ret, fmt);
-    LLOG("RUNTIME ERROR: %s", ret.c_str());
+    LLOG("RUNTIME ERROR: %s", message.c_str());
     LLOG();
 #ifndef NDEBUG
     if (debuggerPresent())
@@ -25,7 +23,7 @@ NORETURN void throw_runtime_error(const char* fmt, ...)
         assert(0);
     }
 #endif
-    throw std::runtime_error(ret);
+    throw std::runtime_error(message);
 }
 
 std::string fmtStr(const char* fmt, ...)
@@ -165,16 +163,22 @@ void logdetail::appendQuoted(BoundedText& out, std::string_view text)
     appendQuotedTo(out, text);
 }
 
+// The one catch of a formatter's exception, on any thread: the log names the format, and the exception goes on
 void logdetail::formatFmt(std::string& out, std::string_view format, std::format_args args)
 {
     out.clear();
-    // Thrown on the logger thread, it would stop the queue at this record
     try
     {
         std::vformat_to(std::back_inserter(out), format, args);
     }
-    catch (const std::format_error& error)
+    catch (const std::exception& error)
     {
-        out = std::format("bad format \"{}\": {}", format, error.what());
+        writeFormatException(format, error.what());
+        throw;
+    }
+    catch (...)
+    {
+        writeFormatException(format, nullptr);
+        throw;
     }
 }

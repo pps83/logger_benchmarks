@@ -9,14 +9,13 @@
 #include <string>
 #include <thread>
 
-namespace
-{
+// Not in an unnamed namespace: without exceptions the test returns early and does not use the
+// options, and clang then reports the constants of a type with internal linkage as unused
 struct BoundedControlOptions : quill::FrontendOptions
 {
   static constexpr quill::QueueType queue_type = quill::QueueType::BoundedDropping;
   static constexpr size_t initial_queue_capacity = 4096;
 };
-} // namespace
 
 TEST_CASE("bounded_dropping_oversized_control")
 {
@@ -26,7 +25,7 @@ TEST_CASE("bounded_dropping_oversized_control")
   using Frontend = quill::FrontendImpl<BoundedControlOptions>;
   auto sink = Frontend::create_sink<quill::NullSink>("bounded_dropping_control_sink");
   auto* logger = Frontend::create_logger("bounded_dropping_control_logger", sink,
-                                         quill::PatternFormatterOptions{}, quill::ClockSourceType::System);
+                                         quill::PatternFormatterOptions{}, quill::ClockSource::system());
   std::string const oversized(8192, 'x');
   CHECK_THROWS_AS(logger->set_mdc("request", oversized), quill::QuillError);
   CHECK_THROWS_AS(logger->erase_mdc(oversized), quill::QuillError);
@@ -38,7 +37,7 @@ TEST_CASE("bounded_dropping_oversized_control")
   std::atomic<bool> completed{false};
   std::thread producer{[&]
                        {
-                         while (logger->template log_statement<false>(&metadata))
+                         while (logger->log_statement(&metadata))
                          {
                          }
                          full.store(true, std::memory_order_release);

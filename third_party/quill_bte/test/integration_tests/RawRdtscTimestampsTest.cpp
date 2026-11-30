@@ -19,15 +19,9 @@ using namespace quill;
 class TimestampSink : public Sink
 {
 public:
-  void write_log(MacroMetadata const*, uint64_t log_timestamp, std::string_view, std::string_view,
-                 std::string const&, std::string_view, LogLevel, std::string_view, std::string_view,
-                 std::vector<std::pair<std::string, std::string>> const*, std::string_view,
-                 std::string_view) override
-  {
-    timestamps.push_back(log_timestamp);
-  }
+  void write_log(LogRecord const& record) override { timestamps.push_back(record.log_timestamp); }
 
-  void flush_sink() override {}
+  void flush_sink(SinkFlushReason) override {}
 
   std::vector<uint64_t> timestamps;
 };

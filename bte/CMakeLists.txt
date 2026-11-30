@@ -19,7 +19,9 @@ add_library(btelog STATIC
 )
 if (WIN32)
     target_sources(btelog PRIVATE src/GetProcAddr.cpp)
-    target_compile_definitions(btelog PUBLIC NOMINMAX= _CRT_SECURE_NO_WARNINGS= _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+    # As backtest-engine builds: without WIN32_LEAN_AND_MEAN, windows.h makes names such as `small` macros
+    target_compile_definitions(btelog PUBLIC NOMINMAX= WIN32_LEAN_AND_MEAN= _CRT_SECURE_NO_WARNINGS=
+                               _WIN32_WINNT=0x0A00 WINVER=0x0A00)
 endif()
 target_include_directories(btelog PUBLIC src ${THIRD_PARTY}/quill_bte/include ${THIRD_PARTY}/int128/include)
 if (MSVC)

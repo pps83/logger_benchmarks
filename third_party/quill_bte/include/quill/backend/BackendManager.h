@@ -10,7 +10,6 @@
 #include "quill/backend/BackendWorker.h"
 #include "quill/backend/ManualBackendWorker.h"
 #include "quill/core/Attributes.h"
-#include "quill/core/Spinlock.h"
 
 #ifndef QUILL_MODULE
   #include <atomic>
@@ -75,19 +74,32 @@ private:
 
   /***/
   BackendManager() = default;
-  ~BackendManager() { delete _start_once_flag.load(); }
+  ~BackendManager() = default;
 
   /***/
-  QUILL_ATTRIBUTE_COLD void start_backend_thread(BackendOptions const& options)
+  QUILL_ATTRIBUTE_COLD void start_backend_thread(BackendOptions const& options, bool on_current_thread = false)
   {
     // Start the backend worker
-    _backend_worker.run(options);
+    _backend_worker.run(options, on_current_thread);
   }
 
   /***/
-  QUILL_ATTRIBUTE_COLD std::once_flag& get_start_once_flag() noexcept
+  QUILL_ATTRIBUTE_COLD void run_backend_on_current_thread() { _backend_worker.run_on_current_thread(); }
+
+  /**
+   * Calls `start` unless the backend was started and has not been stopped since. The backend is
+   * not started when `start` throws, and callers that arrive meanwhile wait for it to return.
+   */
+  template <typename TStart>
+  QUILL_ATTRIBUTE_COLD void start_once(TStart&& start)
   {
-    return *_start_once_flag.load();
+    std::lock_guard<std::mutex> const start_lock{_start_mutex};
+
+    if (!_is_started)
+    {
+      start();
+      _is_started = true;
+    }
   }
 
   /***/
@@ -95,9 +107,8 @@ private:
   {
     _backend_worker.stop();
 
-    auto* new_flag = new std::once_flag();
-    std::once_flag* old_flag = _start_once_flag.exchange(new_flag);
-    delete old_flag;
+    std::lock_guard<std::mutex> const start_lock{_start_mutex};
+    _is_started = false;
   }
 
   /***/
@@ -154,11 +165,15 @@ private:
   void set_atexit_registered() noexcept { _atexit_registered.store(true); }
 
 private:
-  Spinlock _stop_spinlock;
+  // A std::mutex rather than the Spinlock used elsewhere: stop() holds it while joining the backend
+  // thread, through the whole drain and final flush, so a concurrent caller should sleep instead of
+  // spinning. Spinlock exists so the frontend headers avoid <mutex>; the backend already uses it.
+  std::mutex _stop_mutex;
+  std::mutex _start_mutex;
   BackendWorker _backend_worker;
   ManualBackendWorker _manual_backend_worker{&_backend_worker};
-  std::atomic<std::once_flag*> _start_once_flag{new std::once_flag};
   std::atomic<bool> _atexit_registered{false};
+  bool _is_started{false}; /**< Protected by _start_mutex */
 };
 
 #if defined(_WIN32) && defined(_MSC_VER) && !defined(__GNUC__)

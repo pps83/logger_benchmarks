@@ -1,10 +1,12 @@
 #include "quill/backend/StringFromTime.h"
 #include "DocTestExtensions.h"
 #include "doctest/doctest.h"
+#include <array>
 #include <clocale>
 #include <cstdlib>
 #include <ctime>
 #include <limits>
+#include <string>
 
 TEST_SUITE_BEGIN("StringFromTime");
 
@@ -15,7 +17,7 @@ using namespace quill::detail;
 class ScopedTimezone
 {
 public:
-  explicit ScopedTimezone(char const* timezone)
+  explicit ScopedTimezone(char const* time_zone)
   {
     if (char const* current_tz = std::getenv("TZ"))
     {
@@ -23,7 +25,7 @@ public:
       _had_tz = true;
     }
 
-    setenv("TZ", timezone, 1);
+    setenv("TZ", time_zone, 1);
     tzset();
   }
 
@@ -82,26 +84,98 @@ TEST_CASE("string_from_time_handles_legitimately_empty_strftime_expansion")
 }
 
 /***/
-TEST_CASE("string_from_time_rejects_time_embedding_composite_modifiers")
+TEST_CASE("string_from_time_formats_uncached_specifiers_with_strftime")
 {
-#if !defined(QUILL_NO_EXCEPTIONS)
-  // These modifiers embed the time of day but are not split into dynamic parts, so the displayed
-  // time would silently freeze at the cached value between recalculations. init() must reject
-  // them instead.
-  for (auto const* fmt :
-       {"%X", "%EX", "%c", "%Ec", "%OH", "%OI", "%OM", "%OS", "prefix %H:%M %c suffix"})
+  // These specifiers embed the time of day but are not refreshed from the cached time, so init()
+  // reports them and every timestamp is formatted with strftime() instead of a stale cache
+  for (auto const* fmt : {"%X",   "%EX",          "%c",
+                          "%Ec",  "%OH",          "%OI",
+                          "%OM",  "%OS",          "prefix %H:%M %c suffix",
+                          "%+",   "%-H:%-M:%-S",  "%_H",
+                          "%10S", "%-I:%M:%S %p", "%0k",
+                          "%^l",  "%-s",          "%Es",
+                          "%-T",  "%#R"})
   {
     StringFromTime string_from_time;
-    REQUIRE_THROWS_AS(string_from_time.init(fmt, Timezone::GmtTime), QuillError);
+    REQUIRE_FALSE(string_from_time.init(fmt, Timezone::GmtTime).empty());
   }
 
-  // escaped variants are literal text and must remain accepted
-  for (auto const* fmt : {"literal %%X", "literal %%EX", "literal %%c", "literal %%Ec",
-                          "literal %%OH", "literal %%OI", "literal %%OM", "literal %%OS"})
+#if !defined(__MINGW32__) || defined(_UCRT)
+  {
+    // %r is the time of day as the locale writes it. The C runtime of legacy MinGW does not have
+    // it, and there it is expanded to specifiers that are cached
+    StringFromTime string_from_time;
+    REQUIRE_FALSE(string_from_time.init("%r", Timezone::GmtTime).empty());
+  }
+#endif
+
+  // escaped variants are literal text and date specifiers with flags are cached as usual
+  for (auto const* fmt :
+       {"literal %%X", "literal %%EX", "literal %%c", "literal %%Ec", "literal %%OH", "literal %%OI",
+        "literal %%OM", "literal %%OS", "literal %%-H", "%-d/%-m/%Y %H:%M:%S", "%Ey %Od %_e"})
   {
     StringFromTime string_from_time;
-    string_from_time.init(fmt, Timezone::GmtTime);
+    REQUIRE(string_from_time.init(fmt, Timezone::GmtTime).empty());
   }
+
+#if defined(_WIN32)
+  // The Windows CRT does not accept the glibc and BSD strftime flags
+  std::array<char const*, 3> const formatted_patterns{"%X", "%c", "prefix %H:%M %c suffix"};
+#else
+  std::array<char const*, 12> const formatted_patterns{
+    "%X",          "%EX", "%c", "%Ec", "%OH", "%OI", "%OM", "%OS", "prefix %H:%M %c suffix",
+    "%-H:%-M:%-S", "%_M", "%r"};
+#endif
+
+  for (auto const* fmt : formatted_patterns)
+  {
+    StringFromTime string_from_time;
+    REQUIRE_FALSE(string_from_time.init(fmt, Timezone::GmtTime).empty());
+
+    // Crosses a second, a minute, an hour and noon from 2023-11-14 22:13:20 UTC
+    time_t const start{1'700'000'000};
+    for (time_t const timestamp : {start, start + 1, start + 61, start + 3600, start + 15 * 3600})
+    {
+      tm time_info{};
+      gmtime_rs(&timestamp, &time_info);
+
+      std::array<char, 256> expected{};
+      REQUIRE_NE(std::strftime(expected.data(), expected.size(), fmt, &time_info), 0u);
+      REQUIRE_EQ(string_from_time.format_timestamp(timestamp), std::string{expected.data()});
+    }
+  }
+}
+
+/***/
+TEST_CASE("string_from_time_formats_r_as_the_locale_does")
+{
+#if defined(__MINGW32__) && !defined(_UCRT)
+  // The C runtime of legacy MinGW has no %r, which is expanded to %I:%M:%S %p there
+  return;
+#else
+  // The locale of the process is put back also when an assertion below fails
+  struct LocaleRestorer
+  {
+    ~LocaleRestorer() { std::setlocale(LC_TIME, previous_locale.c_str()); }
+    std::string previous_locale;
+  } const locale_restorer{std::setlocale(LC_TIME, nullptr)};
+
+  // %r is %I:%M:%S %p in the C locale only. Skipped where this locale is not installed
+  if (!std::setlocale(LC_TIME, "ja_JP.UTF-8"))
+  {
+    return;
+  }
+
+  StringFromTime string_from_time;
+  REQUIRE_FALSE(string_from_time.init("%r", Timezone::GmtTime).empty());
+
+  time_t const timestamp{1'700'000'000};
+  tm time_info{};
+  gmtime_rs(&timestamp, &time_info);
+
+  std::array<char, 256> expected{};
+  REQUIRE_NE(std::strftime(expected.data(), expected.size(), "%r", &time_info), 0u);
+  REQUIRE_EQ(string_from_time.format_timestamp(timestamp), std::string{expected.data()});
 #endif
 }
 
@@ -599,9 +673,9 @@ public:
     return quill::detail::StringFromTime::_next_quarter_hour_timestamp(timestamp);
   }
 
-  static std::vector<char> safe_strftime(char const* format_string, time_t timestamp, Timezone timezone)
+  static std::string safe_strftime(char const* format_string, time_t timestamp, Timezone time_zone)
   {
-    return quill::detail::StringFromTime::_safe_strftime(format_string, timestamp, timezone);
+    return quill::detail::StringFromTime::_safe_strftime(format_string, timestamp, time_zone);
   }
 };
 
@@ -626,6 +700,24 @@ TEST_CASE("next_noon_or_midnight_timestamp")
     time_t const res = StringFromTimeMock::next_noon_or_midnight_timestamp(timestamp);
     REQUIRE_EQ(res, expected_timestamp);
   }
+
+  // At noon and at midnight it is the one that follows, and a second earlier it is that one
+  REQUIRE_EQ(StringFromTimeMock::next_noon_or_midnight_timestamp(1599048000), 1599091200);
+  REQUIRE_EQ(StringFromTimeMock::next_noon_or_midnight_timestamp(1599091200), 1599134400);
+  REQUIRE_EQ(StringFromTimeMock::next_noon_or_midnight_timestamp(1599091199), 1599091200);
+
+  // A year that gmtime() does not convert on every platform: 5000-01-01 00:00:01
+  if constexpr (sizeof(time_t) > 4)
+  {
+    REQUIRE_EQ(StringFromTimeMock::next_noon_or_midnight_timestamp(static_cast<time_t>(95'617'584'001LL)),
+               static_cast<time_t>(95'617'627'200LL));
+  }
+
+  // The last half day that a time_t can hold has no next noon or midnight, as in 2038 for 32 bits
+  constexpr time_t max_timestamp{(std::numeric_limits<time_t>::max)()};
+  REQUIRE_EQ(StringFromTimeMock::next_noon_or_midnight_timestamp(max_timestamp), max_timestamp);
+  REQUIRE_EQ(StringFromTimeMock::next_noon_or_midnight_timestamp(max_timestamp - 1), max_timestamp);
+  REQUIRE_LT(StringFromTimeMock::next_noon_or_midnight_timestamp(max_timestamp - (24 * 60 * 60)), max_timestamp);
 }
 
 /***/

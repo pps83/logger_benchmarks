@@ -605,8 +605,12 @@ TEST_CASE("pattern_formatter_source_location_prefix")
   }
 
   {
-    po.source_location_path_strip_prefix =
-      repo_root.filename().string() + static_cast<char>(detail::PATH_PREFERRED_SEPARATOR);
+#if defined(_WIN32) && defined(_MSC_VER) && !defined(__GNUC__)
+    char const source_path_separator{'\\'};
+#else
+    char const source_path_separator{'/'};
+#endif
+    po.source_location_path_strip_prefix = repo_root.filename().string() + source_path_separator;
     PatternFormatter pattern_formatter{po};
 
     auto const& formatted_buffer =
@@ -647,7 +651,7 @@ TEST_CASE("pattern_formatter_process_function_name")
       bool all_digits = true;
       for (size_t i = pos + 1; i < sv.length(); ++i)
       {
-        if (!std::isdigit(sv[i]))
+        if ((sv[i] < '0') || (sv[i] > '9'))
         {
           all_digits = false;
           break;
@@ -677,7 +681,7 @@ TEST_CASE("pattern_formatter_process_function_name")
 
 struct PatternFormatterMock : public PatternFormatter
 {
-  PatternFormatterMock() : PatternFormatter(PatternFormatterOptions{}) {};
+  PatternFormatterMock() : PatternFormatter(PatternFormatterOptions{}) {}
 
   std::string process_source_location_path(std::string_view source_location,
                                            std::string const& strip_prefix, bool remove_relative_paths) const
@@ -687,6 +691,22 @@ struct PatternFormatterMock : public PatternFormatter
       source_location, strip_prefix, remove_relative_paths)};
   }
 };
+
+TEST_CASE("process_source_location_path_uses_last_occurrence")
+{
+  PatternFormatterMock formatter;
+
+  // The last relative path is removed, whichever separator it uses
+  REQUIRE_EQ(formatter.process_source_location_path("/a/../b/..\\c/../d/file.cpp:12", "", true),
+             std::string{"d/file.cpp:12"});
+  REQUIRE_EQ(formatter.process_source_location_path("/a/../b/../c/..\\d/file.cpp:12", "", true),
+             std::string{"d/file.cpp:12"});
+
+  // The path is stripped after the last occurrence of the prefix, which can overlap an earlier one
+  REQUIRE_EQ(formatter.process_source_location_path("/src/app/src/lib/file.cpp:7", "src", false),
+             std::string{"lib/file.cpp:7"});
+  REQUIRE_EQ(formatter.process_source_location_path("/x/aaa/file.cpp:7", "aa", false), std::string{"file.cpp:7"});
+}
 
 TEST_CASE("process_source_location_path")
 {
@@ -766,7 +786,12 @@ TEST_CASE("process_source_location_path")
     char const* path = "/home/user/quill/test/unit_tests/file.cpp";
 #endif
 
-    std::string prefix = std::string{"quill"} + static_cast<char>(detail::PATH_PREFERRED_SEPARATOR);
+#if defined(_WIN32) && defined(_MSC_VER) && !defined(__GNUC__)
+    char const source_path_separator{'\\'};
+#else
+    char const source_path_separator{'/'};
+#endif
+    std::string prefix = std::string{"quill"} + source_path_separator;
     bool remove_relative = false;
 
     auto result = formatter.process_source_location_path(path, prefix, remove_relative);
@@ -1292,6 +1317,107 @@ TEST_CASE("pattern_format_specifiers")
 
   REQUIRE_EQ(fmtquill::to_string(formatted_buffer),
              "|  test_logger|   INFO   |**test_thread**|hello|\n");
+}
+
+TEST_CASE("pattern_format_specifiers_pad_non_ascii_values_by_display_width")
+{
+  // Padded ASCII values are padded without fmt; a padded value with other characters still goes
+  // through fmt, which pads it by its display width
+  PatternFormatter formatter{PatternFormatterOptions{"|%(logger:<9)|%(thread_name:*^9)|%(message)|",
+                                                     "%H:%M:%S.%Qns", Timezone::GmtTime, false}};
+
+  uint64_t const ts{1579815761000023000};
+  char const* thread_id = "31341";
+  MacroMetadata macro_metadata{
+    __FILE__ ":" QUILL_STRINGIFY(__LINE__), __func__, "hello", nullptr, LogLevel::Info, MacroMetadata::Event::Log};
+  std::vector<std::pair<std::string, std::string>> named_args;
+
+  std::string const ascii_logger = "cafe";
+  auto const& ascii_buffer =
+    formatter.format(ts, thread_id, "main", process_id, ascii_logger, "INFO", "I", macro_metadata,
+                     &named_args, "hello", std::string_view{});
+  REQUIRE_EQ(fmtquill::to_string(ascii_buffer), "|cafe     |**main***|hello|\n");
+
+  std::string const non_ascii_logger = "123456\xc3\xa9";
+  auto const& non_ascii_buffer =
+    formatter.format(ts, thread_id, "\xe4\xb8\xad", process_id, non_ascii_logger, "INFO", "I",
+                     macro_metadata, &named_args, "hello", std::string_view{});
+  REQUIRE_EQ(fmtquill::to_string(non_ascii_buffer),
+             fmtquill::format("|{:<9}|{:*^9}|hello|\n", non_ascii_logger, "\xe4\xb8\xad"));
+}
+
+TEST_CASE("pattern_format_specifiers_pad_empty_and_wide_values")
+{
+  // An empty value is all fill, and a value as wide as the width or wider gets no padding
+  PatternFormatter formatter{PatternFormatterOptions{
+    "|%(logger:*<4)|%(thread_name:>4)|%(log_level:^4)|%(message)|", "%H:%M:%S.%Qns", Timezone::GmtTime, false}};
+
+  uint64_t const ts{1579815761000023000};
+  char const* thread_id = "31341";
+  MacroMetadata macro_metadata{
+    __FILE__ ":" QUILL_STRINGIFY(__LINE__), __func__, "hello", nullptr, LogLevel::Warning, MacroMetadata::Event::Log};
+  std::vector<std::pair<std::string, std::string>> named_args;
+
+  auto const& formatted_buffer =
+    formatter.format(ts, thread_id, "main", process_id, std::string_view{}, "WARNING", "W",
+                     macro_metadata, &named_args, "hello", std::string_view{});
+
+  REQUIRE_EQ(fmtquill::to_string(formatted_buffer), "|****|main|WARNING|hello|\n");
+  REQUIRE_EQ(fmtquill::to_string(formatted_buffer),
+             fmtquill::format("|{:*<4}|{:>4}|{:^4}|hello|\n", "", "main", "WARNING"));
+}
+
+TEST_CASE("pattern_format_specifiers_pad_past_the_buffer_capacity")
+{
+  // The padding is wider than the formatter's inline buffer, which has to grow
+  PatternFormatter formatter{PatternFormatterOptions{"%(logger:>600)|%(message:_<700)|",
+                                                     "%H:%M:%S.%Qns", Timezone::GmtTime, false}};
+
+  uint64_t const ts{1579815761000023000};
+  char const* thread_id = "31341";
+  std::string const logger_name = "test_logger";
+  MacroMetadata macro_metadata{
+    __FILE__ ":" QUILL_STRINGIFY(__LINE__), __func__, "hello", nullptr, LogLevel::Info, MacroMetadata::Event::Log};
+  std::vector<std::pair<std::string, std::string>> named_args;
+
+  auto const& formatted_buffer =
+    formatter.format(ts, thread_id, thread_name, process_id, logger_name, "INFO", "I",
+                     macro_metadata, &named_args, "hello", std::string_view{});
+
+  REQUIRE_EQ(fmtquill::to_string(formatted_buffer),
+             std::string(589, ' ') + "test_logger|hello" + std::string(695, '_') + "|\n");
+}
+
+TEST_CASE("pattern_format_specifiers_truncate_to_precision")
+{
+  // ASCII values are truncated to the precision without fmt; a value with other characters in its
+  // truncated part still goes through fmt, which counts the precision in display columns
+  PatternFormatter formatter{PatternFormatterOptions{
+    "|%(logger:<6.4)|%(thread_name:.3)|%(message:*^7.5)|", "%H:%M:%S.%Qns", Timezone::GmtTime, false}};
+
+  uint64_t const ts{1579815761000023000};
+  char const* thread_id = "31341";
+  MacroMetadata macro_metadata{
+    __FILE__ ":" QUILL_STRINGIFY(__LINE__), __func__, "hello", nullptr, LogLevel::Info, MacroMetadata::Event::Log};
+  std::vector<std::pair<std::string, std::string>> named_args;
+
+  std::string const ascii_logger = "test_logger";
+  auto const& ascii_buffer =
+    formatter.format(ts, thread_id, "main_thread", process_id, ascii_logger, "INFO", "I",
+                     macro_metadata, &named_args, "hello world", std::string_view{});
+  REQUIRE_EQ(fmtquill::to_string(ascii_buffer), std::string{"|test  |mai|*hello*|\n"});
+
+  // Non-ASCII within the precision of the logger and the thread name, and after it in the message
+  std::string const non_ascii_logger = "ab\xc3\xa9wxyz";
+  std::string const non_ascii_thread_name = "\xe4\xb8\xad\xe6\x96\x87";
+  std::string const non_ascii_message = "hello\xc3\xa9";
+  auto const& non_ascii_buffer =
+    formatter.format(ts, thread_id, non_ascii_thread_name, process_id, non_ascii_logger, "INFO",
+                     "I", macro_metadata, &named_args, non_ascii_message, std::string_view{});
+  REQUIRE_EQ(fmtquill::to_string(non_ascii_buffer),
+             fmtquill::format("|{:<6.4}|{:.3}|{:*^7.5}|\n", non_ascii_logger, non_ascii_thread_name,
+                              non_ascii_message));
+  REQUIRE_EQ(fmtquill::to_string(non_ascii_buffer), std::string{"|ab\xc3\xa9w  |\xe4\xb8\xad|*hello*|\n"});
 }
 
 TEST_CASE("pattern_with_literal_braces")

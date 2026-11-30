@@ -1,29 +1,26 @@
 .. title:: Binary Protocols
 
+.. meta::
+   :description: Log binary protocol messages such as SBE from C++: decode them into readable text on the backend thread, or write raw bytes and pcap captures for replay.
+
 Binary Protocols
 ================
 
-Use this page to log binary protocol data (e.g., SBE messages) with deferred formatting on the backend thread.
+Decode a binary protocol such as SBE into readable logs, or record its original bytes for replay. Use
+``LOG_BINARY`` for raw data and ``PcapWriter`` for captures that Wireshark and tcpdump can read.
 
 Logging Binary Protocols with Deferred Formatting
 -------------------------------------------------
-The library provides efficient logging of binary data in human-readable text format. While the logged data might be in
-binary format initially, the library always produces text-based log files.
-The ``BinaryDataDeferredFormatCodec`` enables efficient logging of variable-sized binary data by:
-
-1. Copying the raw binary bytes on the hot path (critical performance section)
-2. Deferring the expensive formatting operation to the backend logging thread
-
-This approach is particularly useful for high-performance applications that need to log binary protocol messages like
-custom binary formats without impacting application performance.
+``BinaryDataDeferredFormatCodec`` copies a variable-length payload on the caller and runs its formatter on
+the backend. This produces text. To keep the bytes, see `Raw Binary File Writing`_.
 
 Implementation Steps
 --------------------
-To log binary data with deferred formatting, follow these steps:
+The following steps connect a protocol's buffer type, formatter and codec.
 
 1. Create a Tag Struct
 ~~~~~~~~~~~~~~~~~~~~~~
-First, define an empty struct to serve as a tag for your binary protocol
+Use an empty type to identify the protocol.
 
 .. code-block:: cpp
 
@@ -31,7 +28,7 @@ First, define an empty struct to serve as a tag for your binary protocol
 
 2. Define a Type Alias Using BinaryData
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-Create a type alias using ``quill::BinaryData<T>`` to reference your binary data:
+Name the corresponding ``quill::BinaryData<T>`` view.
 
 .. code-block:: cpp
 
@@ -39,7 +36,7 @@ Create a type alias using ``quill::BinaryData<T>`` to reference your binary data
 
 3. Implement a Formatter for Your Binary Data Type
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-Specialize the ``fmtquill::formatter`` template for your binary data type to define how it should be formatted in log messages:
+Specialize ``fmtquill::formatter`` for the view. Decode the fields you want in the output.
 
 .. code-block:: cpp
 
@@ -62,7 +59,7 @@ Specialize the ``fmtquill::formatter`` template for your binary data type to def
 
 4. Specialize the Codec
 ~~~~~~~~~~~~~~~~~~~~~~~
-Specialize the ``quill::Codec`` template to use ``BinaryDataDeferredFormatCodec`` for your binary data type:
+Use ``BinaryDataDeferredFormatCodec`` in the view's ``quill::Codec`` specialization.
 
 .. code-block:: cpp
 
@@ -73,7 +70,7 @@ Specialize the ``quill::Codec`` template to use ``BinaryDataDeferredFormatCodec`
 
 5. Use in Your Logging Code
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
-Now you can log binary data efficiently:
+Pass the buffer and its length to the log statement.
 
 .. code-block:: cpp
 
@@ -87,9 +84,8 @@ Now you can log binary data efficiently:
 
 Using with SBE (Simple Binary Encoding)
 ---------------------------------------
-SBE is a binary encoding protocol often used in financial systems. (See https://github.com/aeron-io/simple-binary-encoding for more information)
-
-For SBE messages, you can leverage SBE's generated code to decode and format messages:
+`Simple Binary Encoding (SBE) <https://github.com/aeron-io/simple-binary-encoding>`_ is used in financial
+systems. The formatter below uses the generated message decoder.
 
 .. literalinclude:: ../examples/sbe_binary_data/sbe_logging.cpp
    :language: cpp
@@ -97,8 +93,7 @@ For SBE messages, you can leverage SBE's generated code to decode and format mes
 
 Example Output
 ~~~~~~~~~~~~~~
-The above example provides human-readable interpretation of the binary SBE messages while maintaining high performance
-on the critical path. The log output might look like this.
+The decoded fields appear as text.
 
 .. code-block:: text
 
@@ -120,8 +115,7 @@ on the critical path. The log output might look like this.
 Binary Protocol Logging with Custom Message Types
 -------------------------------------------------
 
-In addition to SBE, you can use this approach with any binary protocol. This example demonstrates
-logging different types of binary messages with custom formatting:
+The same approach handles other protocols. This example formats several custom message types.
 
 .. literalinclude:: ../examples/binary_protocol_logging.cpp
    :language: cpp
@@ -130,18 +124,134 @@ logging different types of binary messages with custom formatting:
 Raw Binary File Writing
 -----------------------
 
-While Quill is primarily designed for human-readable text logging, it can also be configured to write raw bytes directly to files. This is useful for asynchronously writing binary data received from sources like network sockets, sensors, or other external systems to .bin files without any processing or formatting.
+``LOG_BINARY(logger, data, size)`` copies ``size`` bytes into the caller's queue. The backend orders the record
+by timestamp and delivers it without formatting, newline, sanitization, severity checks or sink filters.
+Use it for network, sensor or market data feeds you want to replay.
 
-.. note::
-   This is **not binary logging** - it's simply asynchronous writing of raw bytes to files using Quill's backend thread.
+- ``FileSink`` and ``RotatingFileSink`` write the bytes verbatim by default. Rotation keeps a record in one file.
+  For variable lengths use ``FileSinkConfig::set_binary_record_framing()`` (see `Framing Records`_).
+- ``FileSinkConfig::set_file_header()`` starts each new file, including rotations, with bytes such as a magic
+  number, global pcap header or CSV header row. See `Writing pcap Files`_.
+- A custom ``write_binary(BinaryRecord const&)`` can frame or forward the payload using its timestamp, thread,
+  logger and call-site metadata. ``StreamSink`` writes bytes to its stream. The default callback, JSON sinks
+  and ``ConsoleSink`` ignore them, so those sinks may coexist with a binary file sink. Ignored payloads do
+  not count toward ``RotatingJsonFileSink`` size rotation, but the record's timestamp can still trigger a
+  time-based rotation.
 
-To write raw bytes to files, you **must** configure these critical options:
+Use a dedicated logger and file sink to keep text out of a binary recording. A full dropping queue loses
+binary records just like logs. Choose a blocking queue (the default) when the recording must be complete.
 
-1. **Backend Options**: Disable character validation (global setting)
-2. **Pattern Formatter**: Use message-only pattern with no suffix (for the binary logger only)
-
-This example demonstrates asynchronously writing raw binary data to a file:
+The example writes fixed-size records and reads them back.
 
 .. literalinclude:: snippets/quill_docs_binary_file_writer.cpp
    :language: cpp
    :linenos:
+
+BinaryWriter
+~~~~~~~~~~~~
+
+``quill::BinaryWriter`` (:cpp:class:`BinaryWriterImpl`) creates a file sink and private logger, as
+:cpp:class:`CsvWriter` does for CSV. Write a record with one call.
+
+.. code-block:: cpp
+
+    quill::FileSinkConfig sink_config;
+    sink_config.set_open_mode('w');
+    sink_config.set_file_header(file_header);
+
+    quill::BinaryWriter writer{"orders.bin", sink_config};
+    writer.write(&event, sizeof(event));
+
+The writer also accepts ``RotatingFileSinkConfig`` or one or more supplied sinks. Use ``LOG_BINARY`` on your
+own logger if a sink needs the source location of each log site.
+
+Writers for the same filename share its sink. Incompatible file headers or record framing throw ``QuillError``.
+The writer logger's level is ``None``, so regular messages, including those sent via ``Frontend::get_all_loggers()``,
+cannot interleave text with its data.
+
+Framing Records
+~~~~~~~~~~~~~~~
+
+Fixed-size records need no separator. For variable sizes, choose a prefix in machine byte order.
+
+.. list-table::
+   :header-rows: 1
+
+   * - ``BinaryRecordFraming``
+     - Written before the bytes of each record
+   * - ``None``
+     - Nothing. This is the default.
+   * - ``Size``
+     - The number of bytes of the record, as a ``uint32_t``
+   * - ``TimestampAndSize``
+     - The timestamp of the record in nanoseconds since epoch, as a ``uint64_t``, then the number of bytes of the
+       record, as a ``uint32_t``
+
+.. code-block:: cpp
+
+    quill::FileSinkConfig sink_config;
+    sink_config.set_binary_record_framing(quill::BinaryRecordFraming::TimestampAndSize);
+
+    quill::BinaryWriter writer{"feed.bin", sink_config};
+    writer.write(message, message_size);
+
+The frame reuses the queued timestamp and counts toward ``rotation_max_file_size``. A frame and its payload
+always rotate together. ``FileEventNotifier::before_write`` can transform records and file headers. The
+size in the frame describes the transformed payload.
+
+For a caller-built header (e.g. receive time), ``BinaryWriter::write(header, header_size, data, size)``
+or ``Logger::log_binary()`` copies both parts as one record. The payload is copied once and remains
+adjacent to its header.
+
+``Logger::log_binary()`` retains a pointer to call-site metadata normally supplied by ``LOG_BINARY``.
+Keep the metadata and its strings valid until the backend writes the record.
+
+.. code-block:: cpp
+
+    static constexpr quill::MacroMetadata metadata{
+      "feed_handler.cpp:42", "on_packet", "", nullptr, quill::LogLevel::None, quill::MacroMetadata::Event::Binary};
+
+    logger->log_binary(&metadata, header, header_size, data, size);
+
+Writing pcap Files
+------------------
+
+``quill::PcapWriter`` (:cpp:class:`PcapWriterImpl`) starts each file, including rotations, with the 24-byte
+pcap header. ``write_packet(packet, size, timestamp_ns)`` builds a 16-byte timestamp and size header on the
+caller and enqueues it with the packet. The packet is copied once and rotates with its header.
+
+This capture starts a new file every hour.
+
+.. code-block:: cpp
+
+    quill::RotatingFileSinkConfig sink_config;
+    sink_config.set_rotation_frequency_and_interval('H', 1);
+
+    quill::PcapWriter pcap_writer{"quill_capture.pcap", sink_config};
+
+    // An Ethernet frame that the application received, and the time it was received at
+    pcap_writer.write_packet(frame, frame_size, receive_time_ns);
+
+    // Writes the packets that are still queued and closes the file
+    pcap_writer.close();
+
+`examples/pcap_writing.cpp <https://github.com/odygrd/quill/blob/master/examples/pcap_writing.cpp>`_ builds
+the UDP packets. Open the capture in Wireshark or read it with ``tcpdump``.
+
+.. code-block:: shell
+
+    $ tcpdump -nn -r quill_capture.pcap
+    reading from file quill_capture.pcap, link-type EN10MB (Ethernet), snapshot length 262144
+    02:44:29.852168 IP 10.0.0.1.5000 > 239.1.1.1.6000: UDP, length 21
+    02:44:29.852219 IP 10.0.0.1.5000 > 239.1.1.1.6000: UDP, length 21
+    02:44:29.852220 IP 10.0.0.1.5000 > 239.1.1.1.6000: UDP, length 21
+
+Set link type and snapshot length (maximum captured bytes per packet) in the constructor. Timestamps
+use nanoseconds.
+
+- The default file mode appends. For a non-empty file, byte order, timestamp precision, snapshot length and
+  link type must match its existing header or construction throws ``QuillError``. The sink rechecks on every
+  later open, including after file removal, and stays closed on mismatch.
+- Writers sharing a filename must agree on its pcap header, including link type, or creation throws ``QuillError``.
+- For truncated input, ``write_packet(packet, captured_size, original_size, timestamp_ns)`` records both sizes.
+- A timestamp or size outside the pcap record field range throws ``QuillError``.

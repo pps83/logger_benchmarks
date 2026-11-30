@@ -27,13 +27,7 @@ class RemovalFlushErrorSink final : public Sink
 public:
   explicit RemovalFlushErrorSink(std::string error) : _error(std::move(error)) {}
 
-  void write_log(MacroMetadata const*, uint64_t, std::string_view, std::string_view,
-                 std::string const&, std::string_view, LogLevel, std::string_view, std::string_view,
-                 std::vector<std::pair<std::string, std::string>> const*, std::string_view, std::string_view) override
-  {
-  }
-
-  void flush_sink() override {}
+  void write_log(LogRecord const& /* record */) override {}
 
   void flush_sink(SinkFlushReason reason) override
   {
@@ -74,8 +68,8 @@ TEST_CASE("remove_logger_blocking")
         FileSinkConfig cfg;
         cfg.set_open_mode('w');
 
-        // For this test only we use the default buffer size, it should not make any difference it
-        // is just for testing the default behaviour and code coverage
+        // For this test only the write buffer of the sink is disabled, it should not make any
+        // difference it is just for code coverage
         cfg.set_write_buffer_size(0);
 
         return cfg;

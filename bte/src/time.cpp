@@ -130,29 +130,36 @@ long long debug_qpcEpochBase()
 static long long NOINLINE calcQpcEpochBase()
 {
     setFreq();
-    const int N = 3;
-    long long tqpc[N], tft[N];
-    for (int i = 0; i < N; ++i)
+    // A stop between the two ft() reads around a qpc() puts the clock off by half the stop, so the tightest pair wins
+    long long qpcAt = 0, ftBefore = 0, diff = std::numeric_limits<long long>::max();
+    long long before = ft();
+    for (int i = 0; i < 3; ++i)
     {
-        tqpc[i] = qpc();
-        tft[i] = ft();
+        const long long at = qpc();
+        const long long after = ft();
+        if (after - before < diff)
+        {
+            diff = after - before;
+            qpcAt = at;
+            ftBefore = before;
+        }
+        before = after;
     }
-    auto diff = tft[N - 1] - tft[N - 2];
     if (diff == 1)
-        diff++; // if diff=1 then make it 2 (this way tft[N - 2] + diff / 2 would be tft[N - 1])
+        diff++; // if diff=1 then make it 2 (this way ftBefore + diff / 2 is the later read)
     long long qpc0_sec, qpc0_nsec;
     if (qpcFreq10MHz)
     {
-        qpc0_sec = tqpc[N - 1] / FREQ_10MHz;
-        qpc0_nsec = tqpc[N - 1] % FREQ_10MHz;
+        qpc0_sec = qpcAt / FREQ_10MHz;
+        qpc0_nsec = qpcAt % FREQ_10MHz;
     }
     else
     {
-        qpc0_sec = tqpc[N - 1] / qpcFreq;
-        qpc0_nsec = tqpc[N - 1] % qpcFreq;
+        qpc0_sec = qpcAt / qpcFreq;
+        qpc0_nsec = qpcAt % qpcFreq;
     }
 
-    auto ftx = tft[N - 2] + diff / 2 - ftEpochBase;
+    auto ftx = ftBefore + diff / 2 - ftEpochBase;
 
     long long ft0_sec = ftx / ftFreq;
     long long ft0_nsec = ftx % ftFreq;

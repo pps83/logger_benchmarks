@@ -32,7 +32,7 @@ void srand64_r(rand_t& state, uint64_t seed); // seed rnd state to reproduce ran
 template<typename rand_t>
 int64_t randRange_r(rand_t& state, int64_t min, int64_t max); // random number in [min, max] range
 
-uint32_t rand32(); // uses global shared state
-uint64_t rand64(); // uses global shared state
-void srand64(uint64_t seed); // seed global shared state to reproduce random sequences. If seed is 0, std::random_device will be used for seeding
-int64_t randRange(int64_t min, int64_t max); // random number in [min, max] range, uses global shared state
+uint32_t rand32(); // uses the global state, the calling thread's own by default
+uint64_t rand64(); // uses the global state, the calling thread's own by default
+void srand64(uint64_t seed); // seed the global state to reproduce random sequences. If seed is 0, std::random_device will be used for seeding
+int64_t randRange(int64_t min, int64_t max); // random number in [min, max] range, uses the global state

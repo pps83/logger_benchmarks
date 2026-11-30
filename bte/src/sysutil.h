@@ -1,5 +1,6 @@
 #pragma once
 // Time ticks, process and thread identity: what the logger needs from the platform, with nothing of the engine's data
+#include "FormatBase.h"
 #include <assert.h>
 #include <stdint.h>
 #include <string>
@@ -152,8 +153,8 @@ private:
 unsigned currentProcessId();
 unsigned currentThreadId();
 void setThreadName(const char* threadName);
-const char* givenThreadName(); // what setThreadName last gave the calling thread, "" if nothing
-void setThreadNameListener(void (*listener)(const char* threadName));
+FIRST_LOG_CODE const char* givenThreadName(); // what setThreadName last gave the calling thread, "" if nothing
+FIRST_LOG_CODE void setThreadNameListener(void (*listener)(const char* threadName));
 bool debuggerPresent();
 
 #ifdef _WIN32

@@ -1,12 +1,19 @@
 #include "format.h"
+#include "sysutil.h"
 #include <stdlib.h>
+#include <string.h>
 
-// Runs before most static initializers, possibly before the logger's own; only when LogTest asks for it
+// Runs before most static initializers, sysutil.cpp's naming of the main thread among them; only when LogTest asks
 struct EarlyLog
 {
     EarlyLog()
     {
-        if (getenv("LOG_EARLY_INIT_TEST"))
+        const char* what = getenv("LOG_EARLY_INIT_TEST");
+        if (what == nullptr)
+            return;
+        if (strcmp(what, "rename") == 0)
+            setThreadName("early name");
+        else
             LOG("logged from an early initializer");
     }
 };

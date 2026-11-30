@@ -1,5 +1,6 @@
-// The Release build fails when a LOG here makes a call, a logCallSiteOne one other than one (LogCallSiteCheck.cmake)
-#include "log.h"
+// LogCallSiteCheck.cmake fails the Release build if a LOG here makes a call, or a logCallSiteOne LOG not exactly one
+#include "logfmt.h"
+#include "FmtArgs.h"
 #include <format>
 #include <string>
 
@@ -80,4 +81,32 @@ extern "C" void logCallSiteOneCustom(int x)
 extern "C" void logCallSiteOneLlog(const char* text)
 {
     LLOG("call site llog %s", text);
+}
+
+static void callSiteSink(int level, const FmtArgs& args)
+{
+    if (level >= 0)
+        vLOG(args);
+}
+
+// A printf-like log that passes an FmtArgs on: its call site passes the values on, as a call to printf does
+template <typename... Args>
+static void callSiteLog(int level, FmtString<Args...> format, const Args&... args)
+{
+    fmtForward<&callSiteSink>(level, format, args...);
+}
+
+extern "C" void logCallSiteOneFmtNumbers(int a, double b)
+{
+    callSiteLog(1, "fmt numbers {} {}", a, b);
+}
+
+extern "C" void logCallSiteOneFmtText(const std::string& text, const char* other)
+{
+    callSiteLog(1, "fmt text %s %s", text.c_str(), other);
+}
+
+extern "C" void logCallSiteOneFmtString(const std::string& text, int a)
+{
+    callSiteLog(1, "fmt string {} {}", text, a);
 }

@@ -26,7 +26,8 @@ namespace detail
 /**
  * The producer's side of a BoundedSPSCQueueImpl, light enough to write records without the queue.
  *
- * n bytes fit when reader_pos_cache_plus_capacity - writer_pos >= n. They go to
+ * A record's size n is rounded up with align_queue_record_size(), as the consumer reads it. n bytes
+ * fit when reader_pos_cache_plus_capacity - writer_pos >= n. They go to
  * storage + (writer_pos & mask) and may run past the end of the ring, and become visible to the
  * consumer when the advanced writer_pos is stored in atomic_writer_pos.
  */

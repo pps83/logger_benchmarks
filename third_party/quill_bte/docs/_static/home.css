@@ -1,0 +1,173 @@
+/* Loaded on the homepage only. Colours and surfaces follow the active theme palette. */
+.md-main__inner { margin-top: 0.7rem; }
+.md-content__inner { max-width: 44rem; }
+
+.md-content__inner > h1 {
+    position: relative;
+    margin: 0 0 0.45rem;
+    font-size: clamp(1.45rem, 3vw, 2rem);
+    font-weight: 700;
+    line-height: 1.12;
+    text-wrap: balance;
+}
+
+.md-content__inner > h1 strong { color: var(--md-typeset-a-color); }
+.md-content__inner > h1 .headerlink {
+    position: absolute;
+    margin-inline-start: 0.15em;
+    font-size: 0.55em;
+}
+
+.md-content__inner > .quill-home-intro {
+    max-width: 80ch;
+    margin: 0 0 1.2rem;
+    color: color-mix(in srgb, var(--md-default-fg-color) 76%, var(--md-default-bg-color));
+    font-size: 0.88rem;
+    line-height: 1.5;
+}
+
+.md-content__inner > h2,
+.md-typeset .quill-example > h2 {
+    margin: 1.5rem 0 0.6rem;
+    font-size: 1.22rem;
+    font-weight: 700;
+    line-height: 1.25;
+}
+
+.md-content__inner > h2 + p {
+    max-width: 78ch;
+    margin: 0 0 0.8rem;
+}
+
+.md-typeset .quill-example > h2 { margin-top: 0; }
+
+.quill-example-preview {
+    overflow: hidden;
+    border: 1px solid var(--quill-rule);
+    border-radius: var(--quill-radius);
+}
+
+/* Use the link colour for the active tab text as well as its underline. */
+.md-typeset .quill-example .tabbed-set {
+    --md-accent-fg-color: var(--md-typeset-a-color);
+    margin: 0;
+}
+.md-typeset .quill-example pre { margin: 0; }
+
+.md-typeset .quill-example .tabbed-labels { background: var(--quill-surface); }
+.md-typeset .quill-example .tabbed-labels > label {
+    padding: 0.4rem 0.85rem;
+    font-size: 0.72rem;
+}
+
+.quill-example .tabbed-set > input:focus-visible ~ .tabbed-labels {
+    outline: 2px solid var(--md-accent-fg-color);
+    outline-offset: -2px;
+}
+
+.md-typeset .quill-example .tabbed-block div.highlight {
+    margin: 0;
+    border: 0;
+    border-radius: 0;
+}
+.md-typeset .quill-example pre > code {
+    padding: 0.75rem 0.85rem;
+    font-size: 0.76rem;
+    line-height: 1.55;
+}
+
+.quill-example-output {
+    padding: 0.5rem 0.85rem;
+    border-top: 1px solid var(--quill-rule);
+}
+.quill-example-output p {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.15rem 0.4rem;
+    align-items: baseline;
+    margin: 0;
+    font-size: 0.73rem;
+}
+.quill-example-output code {
+    padding: 0;
+    background: transparent;
+    font-size: 1em;
+}
+.quill-example-output .si-icon-inline::before,
+.quill-card .si-icon-inline::before { background-color: var(--md-typeset-a-color); }
+
+.quill-example-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.2rem 0.8rem;
+    align-items: center;
+    margin-top: 0.55rem;
+    font-size: 0.72rem;
+    font-weight: 600;
+}
+
+.quill-example-run {
+    padding: 0.34rem 0.7rem;
+    border: 1px solid currentColor;
+    border-radius: 0.3rem;
+    background: var(--quill-tint);
+    color: var(--md-typeset-a-color);
+    font: inherit;
+    cursor: pointer;
+}
+.quill-example-run:hover {
+    background: var(--md-typeset-a-color);
+    color: var(--md-default-bg-color);
+}
+.quill-example-open { padding-block: 0.35rem; }
+.quill-example-version {
+    margin: 0.3rem 0 0;
+    color: var(--md-default-fg-color--light);
+    font-size: 0.68rem;
+}
+.quill-example iframe {
+    display: block;
+    width: 100%;
+    height: 26rem;
+    border: 0;
+}
+
+.quill-example :is(a, button):focus-visible {
+    outline: 2px solid var(--md-accent-fg-color);
+    outline-offset: 1px;
+}
+
+.quill-card {
+    padding-block: 0.6rem 0.7rem;
+    border-top: 1px solid var(--quill-rule);
+}
+.md-typeset .quill-card > h3 {
+    display: flex;
+    gap: 0.4rem;
+    align-items: center;
+    margin: 0 0 0.15rem;
+    font-size: 0.88rem;
+    font-weight: 700;
+}
+.quill-card p {
+    margin: 0;
+    font-size: 0.78rem;
+    line-height: 1.5;
+}
+.md-typeset .quill-card a:is(:hover, :focus-visible) { text-decoration: underline; }
+
+/* Align the footer with the article on this page, which has no sidebar. */
+@media screen and (min-width: 76.25em) {
+    .md-footer__inner { padding-left: 0.8rem; }
+    .md-footer-meta__inner { padding-left: 0.2rem; }
+}
+
+@media screen and (max-width: 36em) {
+    .md-content__inner > .quill-home-intro { margin-bottom: 0.85rem; }
+    .md-typeset .quill-example pre > code {
+        padding-inline: 0.65rem;
+        font-size: 0.7rem;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+    }
+}

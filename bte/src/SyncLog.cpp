@@ -45,7 +45,7 @@ static const char* logFileName()
     return (envName && envName[0]) ? envName : kLogFileName;
 }
 
-uint32_t logThreadId()
+FIRST_LOG_CODE uint32_t logThreadId()
 {
 #if defined(_WIN32) || defined(__CYGWIN__)
     return GetCurrentThreadId();
@@ -87,7 +87,7 @@ static ShutdownInProgress lookUpShutdownInProgress()
 static const ShutdownInProgress gShutdownInProgress = lookUpShutdownInProgress();
 #endif
 
-bool processExiting()
+FIRST_LOG_CODE bool processExiting()
 {
 #if defined(_WIN32) || defined(__CYGWIN__)
     return gShutdownInProgress != nullptr && gShutdownInProgress() != FALSE;
@@ -96,25 +96,7 @@ bool processExiting()
 #endif
 }
 
-void readThreadName(char (&name)[kThreadNameWidth + 1])
-{
-    name[0] = '\0';
-#if defined(_WIN32) || defined(__CYGWIN__)
-    PWSTR description = nullptr;
-    if (FAILED(GetThreadDescription(GetCurrentThread(), &description)))
-        return;
-    size_t length = 0;
-    for (; length < kThreadNameWidth && description[length] != 0; ++length)
-        name[length] = description[length] < 128 ? static_cast<char>(description[length]) : '?';
-    name[length] = '\0';
-    LocalFree(description);
-#else
-    // Not the OS's name: a new thread inherits its creator's, so every unnamed thread would carry another's name
-    readGivenThreadName(name);
-#endif
-}
-
-void readGivenThreadName(char (&name)[kThreadNameWidth + 1])
+FIRST_LOG_CODE void readThreadName(char (&name)[kThreadNameWidth + 1])
 {
     const char* given = givenThreadName();
     size_t length = 0;
@@ -586,7 +568,7 @@ void setLogTransitionHook(LogTransitionHook hook)
     gLogTransitionHook.store(hook, std::memory_order_release);
 }
 
-void logTransition(LogTransition transition)
+FIRST_LOG_CODE void logTransition(LogTransition transition)
 {
     if (const LogTransitionHook hook = gLogTransitionHook.load(std::memory_order_acquire))
         hook(transition);
@@ -629,9 +611,28 @@ void logSync(long long timeTick, std::string_view msg)
     writeLogLine(line, ticksToTime(timeTick), logThreadId(), threadName, false);
 }
 
+void writeFormatException(std::string_view format, const char* what)
+{
+    std::string line(kLogPrefixSize, ' ');
+    line += "formatting ";
+    logdetail::appendQuoted(line, format);
+    line += " threw an exception";
+    if (what != nullptr)
+    {
+        line += ": ";
+        line += what;
+    }
+    line += '\n';
+    char name[kThreadNameWidth + 1];
+    readThreadName(name);
+    writeLogLine(line, ticksToTime(timeTicks()), logThreadId(), name, false);
+    flushSyncLog();
+}
+
 // Here, not in AsyncLog.cpp: LLOG reads it too, and a program logging only with LLOG links no async logger
 uint64_t logdetail::quillCounter()
 {
+    countLogCppCall();
     return quill::detail::rdtsc();
 }
 
@@ -640,7 +641,7 @@ static constinit std::atomic<void (*)()> gLlogFlush {nullptr};
 static constinit std::atomic<long long> gRepeatQuietMs {kRepeatCountQuietMs};
 static constinit std::atomic<long long> gRepeatMaxMs {kRepeatCountMaxMs};
 
-void setLlogRedirect(LlogRecordSink sink, void (*flush)())
+FIRST_LOG_CODE void setLlogRedirect(LlogRecordSink sink, void (*flush)())
 {
     gLlogFlush.store(flush, std::memory_order_release);
     gLlogSink.store(sink, std::memory_order_release);
@@ -677,24 +678,29 @@ struct SyncRepeats
     uint64_t count = 0;
     long long firstRepeatAt = 0;
 
-    void writeCount()
-    {
-        if (count == 0)
-            return;
-        const uint64_t repeats = count;
-        count = 0;
-        std::string text;
-        formatRecord(last, text);
-        text.insert(0, "repeated " + std::to_string(repeats) + (repeats > 1 ? " times: " : " time: "));
-        logSync(timeTicks(), text);
-    }
+    FIRST_LOG_CODE void writeCount();
 };
+
+// Not defined in the class: g++ puts no inline function into a section of plain ones
+FIRST_LOG_CODE void SyncRepeats::writeCount()
+{
+    if (count == 0)
+        return;
+    const uint64_t repeats = count;
+    count = 0;
+    std::string text;
+    formatRecord(last, text);
+    // One repeat is the line itself again
+    if (repeats > 1)
+        text.insert(0, "repeated " + std::to_string(repeats) + " times: ");
+    logSync(timeTicks(), text);
+}
 
 // No destructor: LLOGs in the thread's own thread_local destructors and in static destruction still find it
 static constinit thread_local SyncRepeats tSyncRepeats;
 static constinit thread_local bool tSyncRepeatsEnded = false;
 
-// Made at the thread's first synchronous LLOG; once it ran, nobody would write a count, so every LLOG is its own line
+// Made at the thread's first synchronous LLOG; after its destructor no one writes a count, so each LLOG is its own line
 struct SyncRepeatsAtExit
 {
     ~SyncRepeatsAtExit()
@@ -706,7 +712,7 @@ struct SyncRepeatsAtExit
     }
 };
 
-void writeSyncRepeats(bool endRun)
+FIRST_LOG_CODE void writeSyncRepeats(bool endRun)
 {
     tSyncRepeats.writeCount();
     if (endRun)
@@ -734,19 +740,13 @@ void writeSyncRepeatsForCrash()
     if (site.text == nullptr)
         text += "a LOG";
     else
-    {
-        text += site.llog ? "LLOG(" : "LOG(";
         logdetail::appendQuoted(text, site.text);
-        text += ", ";
-        text += site.text + strlen(site.text) + 1;
-        text += ')';
-    }
     text.markCut();
     const size_t size = kLogPrefixSize + text.size;
     line[size] = '\n';
     line[size + 1] = '\0';
     char name[kThreadNameWidth + 1];
-    readGivenThreadName(name);
+    readThreadName(name);
     writeLogLine(line, size + 1, ticksToTime(timeTicks()), logThreadId(), name, false);
 }
 
@@ -771,18 +771,30 @@ static void writeLlogRecord(const unsigned char* record, size_t size)
             return;
         }
         repeats.writeCount();
-        repeats.size = size <= sizeof(repeats.last) ? size : 0;
-        memcpy(repeats.last, record, repeats.size);
+        // None kept until this record's line is written: its formatter may throw, and then it is no line to repeat
+        repeats.size = 0;
     }
     std::string text;
     formatRecord(record, text);
     logSync(timeTicks(), text);
+    if (!tSyncRepeatsEnded && size <= sizeof(repeats.last))
+    {
+        memcpy(repeats.last, record, size);
+        repeats.size = size;
+    }
 }
 
 void logdetail::submitLlog(const unsigned char* record, size_t size)
 {
+    countLogCppCall();
     if (syncLogStopped())
         return;
+    alignas(uint64_t) unsigned char copy[kStackRecordMax];
+    if (record == tSlowRecord)
+    {
+        memcpy(copy, record, size);
+        record = copy;
+    }
     if (const LlogRecordSink sink = gLlogSink.load(std::memory_order_acquire))
     {
         writeSyncRepeats(true);
@@ -797,11 +809,13 @@ void logdetail::submitLlog(const unsigned char* record, size_t size)
 
 void logdetail::llogText(std::string_view text)
 {
-    llogFields(kTextSite, text);
+    countLogCppCall();
+    recordFields<true>(kTextSite, text);
 }
 
 void logdetail::llogFlush()
 {
+    countLogCppCall();
     if (syncLinesDropped())
         return;
     writeSyncRepeats(false);
@@ -813,10 +827,11 @@ void logdetail::llogFlush()
 
 void logdetail::llogFormatted(std::string_view format, std::format_args args)
 {
+    countLogCppCall();
     // Dropped, so not formatted: at exit the CRT's heap can be gone before a detached thread's last LLOG
     if (syncLinesDropped())
         return;
     std::string text;
     formatFmt(text, format, args);
-    llogFields(kTextSite, std::string_view(text));
+    recordFields<true>(kTextSite, std::string_view(text));
 }

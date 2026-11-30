@@ -23,10 +23,7 @@ using namespace quill;
 class SlowStartSink : public Sink
 {
 public:
-  void write_log(MacroMetadata const*, uint64_t, std::string_view, std::string_view, std::string const&,
-                 std::string_view, LogLevel, std::string_view, std::string_view,
-                 std::vector<std::pair<std::string, std::string>> const*, std::string_view,
-                 std::string_view) override
+  void write_log(LogRecord const&) override
   {
     if (!started.exchange(true))
     {
@@ -34,7 +31,7 @@ public:
     }
   }
 
-  void flush_sink() override {}
+  void flush_sink(SinkFlushReason) override {}
 
   std::atomic<bool> started{false};
 };

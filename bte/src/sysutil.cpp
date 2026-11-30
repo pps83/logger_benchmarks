@@ -114,14 +114,28 @@ static void setDebuggerThreadName(DWORD threadID, const char* threadName)
 // Set by the logger while it runs, so renames reach it without this file depending on the logger
 static constinit std::atomic<void (*)(const char*)> gThreadNameListener {nullptr};
 
-void setThreadNameListener(void (*listener)(const char* threadName))
+FIRST_LOG_CODE void setThreadNameListener(void (*listener)(const char* threadName))
 {
     gThreadNameListener.store(listener, std::memory_order_release);
 }
 
 static constinit thread_local char tThreadName[64] = {};
 
-const char* givenThreadName()
+// Run on the main thread, before main: unless setThreadName came first, the log calls it "main"; its OS name stays
+static struct MainThreadName
+{
+    MainThreadName()
+    {
+        if (tThreadName[0] != '\0')
+            return;
+        memcpy(tThreadName, "main", sizeof("main"));
+        // An earlier initializer's LOG already gave the logger this thread's empty name
+        if (auto listener = gThreadNameListener.load(std::memory_order_acquire))
+            listener(tThreadName);
+    }
+} gMainThreadName;
+
+FIRST_LOG_CODE const char* givenThreadName()
 {
     return tThreadName;
 }

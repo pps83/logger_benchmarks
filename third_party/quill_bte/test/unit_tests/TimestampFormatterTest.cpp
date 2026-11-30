@@ -16,6 +16,11 @@ TEST_CASE("simple_format_string")
   REQUIRE_THROWS_AS(TimestampFormatter ts_formatter{"%I:%M%p%Qms%S%Qus z"}, quill::QuillError);
   REQUIRE_THROWS_AS(TimestampFormatter ts_formatter{"%I:%M%p%Qms%S%Qus%Qns z"}, quill::QuillError);
   REQUIRE_THROWS_AS(TimestampFormatter ts_formatter{"%I:%M%p%S%Qus%Qns z"}, quill::QuillError);
+
+  // The one that is used can appear once
+  REQUIRE_THROWS_AS(TimestampFormatter ts_formatter{"%I:%M%p%S.%Qms %Qms"}, quill::QuillError);
+  REQUIRE_THROWS_AS(TimestampFormatter ts_formatter{"%Qns%Qns"}, quill::QuillError);
+  REQUIRE_NOTHROW(TimestampFormatter{"%I:%M%p%S.%Qms %%Qms"});
 #endif
 
   // valid simple string
@@ -198,6 +203,29 @@ TEST_CASE("escaped_fractional_specifiers_are_literals")
     auto const& result = ts_formatter.format_timestamp(timestamp);
     REQUIRE_EQ(result, std::string_view{"%987"});
   }
+}
+
+TEST_CASE("windows_log_gmt_timestamp_has_utc_offset_and_zone")
+{
+#if defined(_WIN32)
+  TimestampFormatter formatter{"%H:%M:%S %z %Z %%z %%Z", quill::Timezone::GmtTime};
+  REQUIRE_EQ(formatter.format_timestamp(std::chrono::nanoseconds{1'750'000'000'000'000'000ll}),
+             "15:06:40 +0000 UTC %z %Z");
+  #if defined(_MSC_VER)
+  TimestampFormatter modified{"%Ez %#OZ", quill::Timezone::GmtTime};
+  REQUIRE_EQ(modified.format_timestamp(std::chrono::nanoseconds{1'750'000'000'000'000'000ll}),
+             "+0000 UTC");
+  #endif
+#endif
+}
+
+TEST_CASE("windows_unsupported_log_timestamp_directive_throws")
+{
+#if defined(_WIN32) && !defined(QUILL_NO_EXCEPTIONS)
+  TimestampFormatter formatter{"%-H", quill::Timezone::GmtTime};
+  REQUIRE_THROWS_AS((void)formatter.format_timestamp(std::chrono::nanoseconds{1'750'000'000'000'000'000ll}),
+                    quill::QuillError);
+#endif
 }
 
 TEST_SUITE_END();

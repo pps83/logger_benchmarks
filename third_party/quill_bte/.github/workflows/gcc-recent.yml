@@ -24,7 +24,7 @@ jobs:
   build:
     name: GCC ${{ matrix.gcc_version }} ${{ matrix.build_type }} C++${{ matrix.std }}
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     container:
       image: gcc:${{ matrix.gcc_version }}
     strategy:
@@ -43,27 +43,27 @@ jobs:
         run: |
           apt-get update
           apt-get install -y cmake make
-          mkdir -p ${{runner.workspace}}/build
-          ls -l ${{runner.workspace}}
+          mkdir -p ${{github.workspace}}/../build
+          ls -l ${{github.workspace}}/..
 
       - name: Configure
         env:
           CXX: ${{matrix.cxx}}
         run: |
-          cd ${{runner.workspace}}/build
-          cmake -DCMAKE_BUILD_TYPE=${{matrix.build_type}} \
+          cd ${{github.workspace}}/../build
+          cmake -DCMAKE_BUILD_TYPE=${{matrix.build_type}} -DCMAKE_CXX_FLAGS_DEBUG=-g1 \
                 -DQUILL_BUILD_BENCHMARKS=${{ matrix.gcc_version >= 14 && matrix.build_type == 'Release' && 'ON' || 'OFF' }} \
                 -DCMAKE_CXX_STANDARD=${{matrix.std}} -DQUILL_BUILD_TESTS=${{matrix.with_tests}} \
                 -DQUILL_BUILD_EXAMPLES=ON -DQUILL_VERBOSE_MAKEFILE=ON $GITHUB_WORKSPACE
 
       - name: Build
         run: |
-          cd ${{runner.workspace}}/build
+          cd ${{github.workspace}}/../build
           cmake --build . --config ${{ matrix.build_type }} --parallel $(nproc)
 
       - name: Test
         run: |
-          cd ${{runner.workspace}}/build
+          cd ${{github.workspace}}/../build
           ctest --build-config ${{ matrix.build_type }} --parallel $(nproc) --output-on-failure
         env:
           CTEST_OUTPUT_ON_FAILURE: True

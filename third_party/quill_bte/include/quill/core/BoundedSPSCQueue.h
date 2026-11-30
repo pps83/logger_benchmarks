@@ -12,23 +12,28 @@
   #include <cstddef>
   #include <cstdint>
   #include <cstring>
+  #include <new>
   #include <string>
 #endif
 
 #if defined(_WIN32)
-  #include <malloc.h>
+// Avoid <windows.h>, as ThreadPrimitives.h does. The size is a SIZE_T, unsigned long in 32-bit Windows
+extern "C"
+{
+  #if defined(_WIN64)
+  __declspec(dllimport) void* __stdcall VirtualAlloc(void*, unsigned long long, unsigned long, unsigned long);
+  __declspec(dllimport) int __stdcall VirtualFree(void*, unsigned long long, unsigned long);
+  #else
+  __declspec(dllimport) void* __stdcall VirtualAlloc(void*, unsigned long, unsigned long, unsigned long);
+  __declspec(dllimport) int __stdcall VirtualFree(void*, unsigned long, unsigned long);
+  #endif
+}
 #else
   #include <sys/mman.h>
-  #if defined(__linux__)
-    // MAP_HUGE_2MB can be missing from older libc headers; construct it from the kernel ABI
-    // values (page size log2, shifted by MAP_HUGE_SHIFT)
-    #if !defined(MAP_HUGE_SHIFT)
-      #define MAP_HUGE_SHIFT 26
-    #endif
-    #if !defined(MAP_HUGE_2MB)
-      #define MAP_HUGE_2MB (21 << MAP_HUGE_SHIFT)
-    #endif
-  #endif
+#endif
+
+#if defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64)
+  #include <intrin.h>
 #endif
 
 QUILL_BEGIN_NAMESPACE
@@ -40,6 +45,64 @@ namespace detail
   #pragma warning(push)
   #pragma warning(disable : 4324)
 #endif
+
+/**
+ * Every queue record starts at a multiple of 8 bytes, so the 8-byte words of a record header never
+ * cross a cache line. The producer and the consumer both round each record size up with this.
+ * It is not a member of BoundedSPSCQueueImpl, where each queue type would instantiate it
+ */
+QUILL_NODISCARD constexpr size_t align_queue_record_size(size_t n) noexcept
+{
+  return (n + 7u) & ~static_cast<size_t>(7u);
+}
+
+/** Records larger than this request their cache lines before they are encoded, see
+ * prefetch_record_for_write() */
+inline constexpr size_t prefetched_record_min_size{256};
+
+/**
+ * Prefetches a cache line with write intent. GCC and Clang emit a read prefetch for
+ * __builtin_prefetch(ptr, 1) unless the target enables PRFCHW, so x86 uses the instruction
+ * directly on x86-64, where CPUs without PREFETCHW execute it as a NOP
+ */
+QUILL_ATTRIBUTE_HOT inline void prefetch_for_write(QUILL_MAYBE_UNUSED void const* ptr) noexcept
+{
+#if defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64)
+  _m_prefetchw(const_cast<void*>(ptr));
+#elif (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+  __asm__ __volatile__("prefetchw %0" : : "m"(*static_cast<char const*>(ptr)));
+#elif defined(__GNUC__) || defined(__clang__)
+  // 32-bit x86 CPUs without PREFETCHW may not treat it as a NOP, the builtin follows the target
+  __builtin_prefetch(ptr, 1, 3);
+#endif
+}
+
+/**
+ * Requests write ownership of the cache lines of a reserved queue record before it is encoded.
+ *
+ * The consumer has read every line of the queue, so each line that the producer writes again has
+ * to be fetched from the consumer's core first. The L2 hardware prefetcher usually does this ahead
+ * of the writes, but it stops doing it for a queue whose pages it has recently seen, e.g. a 128 KiB
+ * queue of 32 pages on Golden Cove. The stores of a large record then wait for their lines one
+ * after the other and fill the store buffer. Requesting the lines first fetches them in parallel.
+ * Only the first 32 lines are requested. Not inlined: the loop would make every call site of a
+ * signature with a string or a container larger, and the call costs little next to such a record
+ */
+QUILL_NOINLINE inline void prefetch_record_for_write(std::byte* record, size_t size) noexcept
+{
+  constexpr uintptr_t cache_line{64};
+  constexpr size_t max_prefetched_bytes{32u * cache_line};
+
+  // The first line is written as soon as encoding starts, a request for it would not be ahead
+  uintptr_t line = (reinterpret_cast<uintptr_t>(record) & ~(cache_line - 1u)) + cache_line;
+  uintptr_t const end =
+    reinterpret_cast<uintptr_t>(record) + ((size < max_prefetched_bytes) ? size : max_prefetched_bytes);
+
+  for (; line < end; line += cache_line)
+  {
+    prefetch_for_write(reinterpret_cast<void const*>(line));
+  }
+}
 
 /**
  * A bounded single producer single consumer ring buffer.
@@ -60,31 +123,69 @@ public:
     BoundedSPSCQueueImpl* bounded_queue{nullptr};
   };
 
+  static constexpr integer_type default_reader_store_percent{5};
+
+  /**
+   * @param prefault false leaves each page of the storage to fault in when it is first written,
+   * which makes the construction much faster
+   * @throws QuillError if the capacity is too large or the storage cannot be allocated
+   */
   QUILL_ATTRIBUTE_HOT explicit BoundedSPSCQueueImpl(integer_type capacity,
                                                     HugePagesPolicy huge_pages_policy = HugePagesPolicy::Never,
-                                                    integer_type reader_store_percent = 5)
-    : _capacity(_validate_capacity(capacity)),
+                                                    integer_type reader_store_percent = default_reader_store_percent,
+                                                    bool prefault = true)
+    : BoundedSPSCQueueImpl(std::nothrow, _validate_capacity(capacity), huge_pages_policy, reader_store_percent)
+  {
+    if (QUILL_UNLIKELY(!has_storage()))
+    {
+      int const error = errno;
+      QUILL_THROW(QuillError{std::string{"Failed to allocate the queue storage. errno: "} + std::to_string(error)});
+    }
+
+    if (!prefault)
+    {
+      return;
+    }
+
+    // The queue never reads bytes it has not written, so this only moves the page faults
+    std::memset(_storage, 0, _prefault_size());
+    _prefaulted = true;
+  }
+
+  /**
+   * Constructs the queue without throwing, to grow an unbounded queue inside a log call.
+   * If the capacity is too large or the allocation fails, has_storage() returns false and the
+   * queue must not be used. Unlike the throwing constructor it does not pre-fault the memory,
+   * which would stall that log call for a time proportional to the capacity.
+   */
+  BoundedSPSCQueueImpl(std::nothrow_t, integer_type capacity, HugePagesPolicy huge_pages_policy,
+                       integer_type reader_store_percent = default_reader_store_percent) noexcept
+    : _capacity(static_cast<integer_type>(next_power_of_two(static_cast<size_t>(capacity)))),
       _mask(_capacity - 1),
       _bytes_per_batch(static_cast<integer_type>(
         (static_cast<double>(_capacity) * static_cast<double>(reader_store_percent)) / 100.0)),
-      _storage(static_cast<std::byte*>(_alloc_aligned(
-        2u * static_cast<size_t>(_capacity), QUILL_CACHE_LINE_ALIGNED, huge_pages_policy))),
       _huge_pages_policy(huge_pages_policy)
   {
-    // Initialise and pre-fault the logical queue region. The second half is scratch space for
-    // records that cross the ring boundary and is written before it is read.
-    std::memset(_storage, 0, static_cast<size_t>(_capacity));
+    if (!_is_supported_capacity(next_power_of_two(static_cast<size_t>(capacity))))
+    {
+      return;
+    }
+
+    _storage = _allocate_storage(2u * static_cast<size_t>(_capacity), huge_pages_policy, _mapped_size);
+
+    if (!_storage)
+    {
+      return;
+    }
 
     _producer.storage = _storage;
     _producer.mask = _mask;
-    _producer.atomic_writer_pos.store(0);
-    _atomic_reader_pos.store(0);
 
     // reader_pos starts at 0, so cached value is 0 + capacity
     _producer.reader_pos_cache_plus_capacity = _capacity;
   }
 
-  ~BoundedSPSCQueueImpl() { _free_aligned(_storage); }
+  ~BoundedSPSCQueueImpl() { _free_storage(_storage, _mapped_size); }
 
   /**
    * Deleted
@@ -92,6 +193,11 @@ public:
   BoundedSPSCQueueImpl(BoundedSPSCQueueImpl const&) = delete;
   BoundedSPSCQueueImpl& operator=(BoundedSPSCQueueImpl const&) = delete;
 
+  /**
+   * The free space is a multiple of the record alignment, as the positions and the capacity are,
+   * so a record that fits also fits once it is rounded up. The request is compared as given:
+   * rounding it up first would wrap a size close to SIZE_MAX to 0
+   */
   QUILL_NODISCARD QUILL_ATTRIBUTE_HOT std::byte* prepare_write(integer_type n) noexcept
   {
     if (static_cast<integer_type>(_producer.reader_pos_cache_plus_capacity - _producer.writer_pos) < n)
@@ -106,6 +212,8 @@ public:
       }
     }
 
+    // Successful writes always have backing storage, as in prepare_write_reserve_cached().
+    QUILL_ASSUME(_producer.storage != nullptr);
     return _producer.storage + (_producer.writer_pos & _producer.mask);
   }
 
@@ -118,14 +226,17 @@ public:
       return WriteReservation{nullptr, writer_pos, this};
     }
 
-    // _storage is never null after construction; hint lets the compiler
+    // A queue that is written to has storage, see has_storage(); the hint lets the compiler
     // eliminate a redundant null-check on the computed write pointer.
     QUILL_ASSUME(_producer.storage != nullptr);
 
     return WriteReservation{_producer.storage + (writer_pos & _producer.mask), writer_pos, this};
   }
 
-  QUILL_ATTRIBUTE_HOT void finish_write(integer_type n) noexcept { _producer.writer_pos += n; }
+  QUILL_ATTRIBUTE_HOT void finish_write(integer_type n) noexcept
+  {
+    _producer.writer_pos += static_cast<integer_type>(align_queue_record_size(n));
+  }
 
   QUILL_ATTRIBUTE_HOT void commit_write() noexcept
   {
@@ -138,11 +249,16 @@ public:
    */
   QUILL_ATTRIBUTE_HOT void finish_and_commit_write(integer_type n) noexcept
   {
-    finish_and_commit_write_reservation(_producer.writer_pos + n);
+    finish_and_commit_write_reservation(_producer.writer_pos + static_cast<integer_type>(align_queue_record_size(n)));
   }
 
   QUILL_ATTRIBUTE_HOT void finish_and_commit_write_reservation(integer_type new_writer_pos) noexcept
   {
+    QUILL_ASSERT(
+      new_writer_pos == static_cast<integer_type>(align_queue_record_size(new_writer_pos)),
+      "finish_and_commit_write_reservation() requires a position rounded up to the record "
+      "alignment, see align_queue_record_size()");
+
     _producer.writer_pos = new_writer_pos;
 
     // set the atomic flag so the reader can see write
@@ -159,7 +275,11 @@ public:
     return _storage + (_reader_pos & _mask);
   }
 
-  QUILL_ATTRIBUTE_HOT void finish_read(integer_type n) noexcept { _reader_pos += n; }
+  QUILL_ATTRIBUTE_HOT void finish_read(integer_type n) noexcept
+  {
+    _last_record_pos = _reader_pos;
+    _reader_pos += static_cast<integer_type>(align_queue_record_size(n));
+  }
 
   QUILL_ATTRIBUTE_HOT void commit_read() noexcept
   {
@@ -171,8 +291,43 @@ public:
     if ((static_cast<integer_type>(_reader_pos - _atomic_reader_pos.load(std::memory_order_relaxed)) >= _bytes_per_batch) ||
         (_writer_pos_cache == _reader_pos))
     {
-      _atomic_reader_pos.store(_reader_pos, std::memory_order_release);
+      _atomic_reader_pos.store(_keep_last_record ? _last_record_pos : _reader_pos, std::memory_order_release);
     }
+  }
+
+  /**
+   * Only meant to be called by the reader, before it reads: from then on the last record read
+   * stays in the queue, where the producer does not overwrite it, until the next one is read.
+   * The producer has that record's room less, so a record must be at most half the capacity to
+   * be sure to fit.
+   */
+  void keep_last_record() noexcept { _keep_last_record = true; }
+
+  /**
+   * Only meant to be called by the reader
+   * @return the last record read, or nullptr if none was read
+   */
+  QUILL_NODISCARD std::byte* last_record() const noexcept
+  {
+    return (_last_record_pos != _reader_pos) ? _storage + (_last_record_pos & _mask) : nullptr;
+  }
+
+  /**
+   * Only meant to be called by the reader. For a queue made without prefault it calls
+   * `fault_pages_in(address, size)` once, with the part of the storage that the constructor
+   * would have pre-faulted, so that the reader faults its pages in ahead of the producer. The
+   * producer may be writing there: the callback must not write to it.
+   */
+  template <typename TFaultPagesIn>
+  void prefault_with(TFaultPagesIn fault_pages_in)
+  {
+    if (_prefaulted || !has_storage())
+    {
+      return;
+    }
+
+    _prefaulted = true;
+    fault_pages_in(static_cast<void*>(_storage), _prefault_size());
   }
 
   /**
@@ -195,6 +350,21 @@ public:
     return false;
   }
 
+  /**
+   * Only meant to be called by the reader
+   * @return how many bytes were read from the queue, a count that wraps around
+   */
+  QUILL_NODISCARD integer_type bytes_read() const noexcept { return _reader_pos; }
+
+  /**
+   * Only meant to be called by the reader
+   * @return how many bytes were written to the queue, a count that wraps around
+   */
+  QUILL_NODISCARD integer_type bytes_written() const noexcept
+  {
+    return _producer.atomic_writer_pos.load(std::memory_order_acquire);
+  }
+
   QUILL_NODISCARD integer_type capacity() const noexcept
   {
     return static_cast<integer_type>(_capacity);
@@ -202,45 +372,19 @@ public:
 
   QUILL_NODISCARD HugePagesPolicy huge_pages_policy() const noexcept { return _huge_pages_policy; }
 
+  /** @return false if a std::nothrow constructed queue could not allocate its storage */
+  QUILL_NODISCARD bool has_storage() const noexcept { return _storage != nullptr; }
+
   /**
    * @note: producer only
    */
   QUILL_NODISCARD QueueProducer<integer_type>& producer() noexcept { return _producer; }
 
 private:
-  /**
-   * align a pointer to the given alignment
-   * @param pointer a pointer the object
-   * @param alignment a pointer the object
-   * @return an aligned pointer for the given object
-   */
-  QUILL_NODISCARD static std::byte* _align_pointer(void* pointer, size_t alignment) noexcept
+  /** Checks a power-of-two capacity fits the position type and the doubled byte allocation. */
+  QUILL_NODISCARD static constexpr bool _is_supported_capacity(size_t rounded_capacity) noexcept
   {
-    QUILL_ASSERT(is_power_of_two(alignment),
-                 "alignment must be a power of two in BoundedSPSCQueue::_align_pointer()");
-    return reinterpret_cast<std::byte*>((reinterpret_cast<uintptr_t>(pointer) + (alignment - 1ul)) &
-                                        ~(alignment - 1ul));
-  }
-
-  /**
-   * Aligned alloc
-   * @param size number of bytes to allocate. An integral multiple of alignment
-   * @param alignment specifies the alignment. Must be a valid alignment supported by the implementation.
-   * @param huge_pages_policy allocate huge pages, only supported on linux
-   * @return On success, returns the pointer to the beginning of newly allocated memory.
-   * To avoid a memory leak, the returned pointer must be deallocated with _free_aligned().
-   * @throws QuillError on failure
-   */
-
-  /**
-   * Validate the requested capacity before any allocation happens. Called from the member
-   * initialiser list so that a bad argument throws before mmap/aligned_malloc leaks memory.
-   */
-  static integer_type _validate_capacity(QUILL_MAYBE_UNUSED integer_type capacity)
-  {
-    size_t const rounded_capacity = next_power_of_two(static_cast<size_t>(capacity));
-
-    constexpr auto max_integer_capacity = []() constexpr
+    constexpr size_t max_integer_capacity = []() constexpr
     {
       // avoid including limits
       if constexpr (sizeof(integer_type) >= sizeof(size_t))
@@ -265,18 +409,24 @@ private:
       }
     }();
 
-    if (QUILL_UNLIKELY(rounded_capacity > max_integer_capacity))
-    {
-      QUILL_THROW(QuillError{"BoundedSPSCQueue capacity exceeds the queue position type"});
-    }
-
     // The logical capacity is tracked as integer_type, but the backing allocation is byte-sized:
-    // two mirrored queue regions plus POSIX alignment metadata. Validate the allocation size in
-    // size_t before multiplying by two, otherwise an extreme capacity can wrap to a tiny mmap.
-    constexpr size_t metadata_size{2u * sizeof(size_t)};
-    constexpr size_t max_rounded_capacity = (SIZE_MAX - metadata_size - QUILL_CACHE_LINE_ALIGNED) / 2u;
+    // two mirrored queue regions, rounded up to whole huge pages when requested. Validate in size_t
+    // before multiplying by two, otherwise an extreme capacity can wrap to a tiny mmap.
+    constexpr size_t huge_page_size{2u * 1024u * 1024u};
+    constexpr size_t max_rounded_capacity = (SIZE_MAX - huge_page_size) / 2u;
 
-    if (QUILL_UNLIKELY(rounded_capacity > max_rounded_capacity))
+    return (rounded_capacity <= max_integer_capacity) && (rounded_capacity <= max_rounded_capacity);
+  }
+
+  /**
+   * Validate the requested capacity before any allocation happens.
+   * @throws QuillError if the capacity is not supported
+   */
+  static integer_type _validate_capacity(integer_type capacity)
+  {
+    size_t const rounded_capacity = next_power_of_two(static_cast<size_t>(capacity));
+
+    if (QUILL_UNLIKELY(!_is_supported_capacity(rounded_capacity)))
     {
       QUILL_THROW(QuillError{"BoundedSPSCQueue capacity is too large"});
     }
@@ -284,91 +434,94 @@ private:
     return static_cast<integer_type>(rounded_capacity);
   }
 
-  QUILL_NODISCARD static void* _alloc_aligned(size_t size, size_t alignment,
-                                              QUILL_MAYBE_UNUSED HugePagesPolicy huge_pages_policy)
+  /**
+   * Allocates the queue storage without throwing. mmap returns page-aligned memory, which
+   * satisfies QUILL_CACHE_LINE_ALIGNED, so the mapping is used directly at its exact size.
+   * On Windows the pages come from VirtualAlloc, not from the heap: the heap holds its lock while
+   * it allocates a block this large, so threads that make their queues at the same time would
+   * wait for each other.
+   * @param size the bytes of both mirrored halves of the queue
+   * @param mapped_size set to the length to release with _free_storage()
+   * @return the storage, or nullptr with errno set on failure
+   */
+  QUILL_NODISCARD static std::byte* _allocate_storage(size_t size, QUILL_MAYBE_UNUSED HugePagesPolicy huge_pages_policy,
+                                                      size_t& mapped_size) noexcept
   {
-#if defined(_WIN32)
-    void* p = _aligned_malloc(size, alignment);
+    mapped_size = size;
 
-    if (!p)
+#if defined(_WIN32)
+    constexpr unsigned long mem_commit_and_reserve{0x3000}; // MEM_COMMIT | MEM_RESERVE
+    constexpr unsigned long page_readwrite{0x04};           // PAGE_READWRITE
+    void* const mem = ::VirtualAlloc(nullptr, size, mem_commit_and_reserve, page_readwrite);
+
+    if (!mem)
     {
-      QUILL_THROW(QuillError{std::string{"_alloc_aligned failed with error message errno: "} +
-                             std::to_string(errno)});
+      errno = ENOMEM;
     }
 
-    return p;
+    return static_cast<std::byte*>(mem);
 #else
-    // Calculate the total size including the metadata and alignment
-    constexpr size_t metadata_size{2u * sizeof(size_t)};
-    size_t total_size{size + metadata_size + alignment};
-
-    // Allocate the memory
-    int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+    int const flags = MAP_PRIVATE | MAP_ANONYMOUS;
 
   #if defined(__linux__)
     if (huge_pages_policy != HugePagesPolicy::Never)
     {
-      // Request 2 MiB pages explicitly so the page size is known. The rounding cannot
-      // overflow: _validate_capacity() caps the capacity well below SIZE_MAX / 2
+      // Request 2 MiB pages explicitly so the page size is known. MAP_HUGE_2MB can be missing
+      // from older libc headers, so build it from the kernel ABI (log2 of the page size << 26).
       constexpr size_t huge_page_size{2u * 1024u * 1024u};
-      total_size = ((total_size + huge_page_size - 1u) / huge_page_size) * huge_page_size;
-      flags |= MAP_HUGETLB | MAP_HUGE_2MB;
+      constexpr int map_huge_2mb{21 << 26};
+      size_t const huge_pages_size = ((size + huge_page_size - 1u) / huge_page_size) * huge_page_size;
+
+      void* const mem = ::mmap(nullptr, huge_pages_size, PROT_READ | PROT_WRITE,
+                               flags | MAP_HUGETLB | map_huge_2mb, -1, 0);
+
+      if (mem != MAP_FAILED)
+      {
+        mapped_size = huge_pages_size;
+        return static_cast<std::byte*>(mem);
+      }
+
+      if (huge_pages_policy == HugePagesPolicy::Always)
+      {
+        return nullptr;
+      }
+
+      // HugePagesPolicy::Try falls back to normal pages
     }
   #endif
 
-    void* mem = ::mmap(nullptr, total_size, PROT_READ | PROT_WRITE, flags, -1, 0);
-
-  #if defined(__linux__)
-    if ((mem == MAP_FAILED) && (huge_pages_policy == HugePagesPolicy::Try))
-    {
-      // we tried but failed allocating huge pages, try normal pages instead. Normal pages do
-      // not need the huge-page-size rounding of the length
-      flags &= ~(MAP_HUGETLB | MAP_HUGE_2MB);
-      total_size = size + metadata_size + alignment;
-      mem = ::mmap(nullptr, total_size, PROT_READ | PROT_WRITE, flags, -1, 0);
-    }
-  #endif
-
-    if (mem == MAP_FAILED)
-    {
-      QUILL_THROW(QuillError{std::string{"mmap failed. errno: "} + std::to_string(errno) +
-                             " error: " + std::strerror(errno)});
-    }
-
-    // Calculate the aligned address after the metadata
-    std::byte* aligned_address = _align_pointer(static_cast<std::byte*>(mem) + metadata_size, alignment);
-
-    // Calculate the offset from the original memory location
-    auto const offset = static_cast<size_t>(aligned_address - static_cast<std::byte*>(mem));
-
-    // Store the size and offset information in the metadata
-    std::memcpy(aligned_address - sizeof(size_t), &total_size, sizeof(total_size));
-    std::memcpy(aligned_address - (2u * sizeof(size_t)), &offset, sizeof(offset));
-
-    return aligned_address;
+    void* const mem = ::mmap(nullptr, size, PROT_READ | PROT_WRITE, flags, -1, 0);
+    return (mem == MAP_FAILED) ? nullptr : static_cast<std::byte*>(mem);
 #endif
   }
 
   /**
-   * Free aligned memory allocated with _alloc_aligned
-   * @param ptr address to aligned memory
+   * The part of the storage that is written to: the logical queue region and the start of the
+   * second half, which is scratch space for records that cross the ring boundary. The storage is
+   * page aligned, so that half starts on a page of its own, which the first record that crosses
+   * the boundary would otherwise fault in.
    */
-  void static _free_aligned(void* ptr) noexcept
+  QUILL_NODISCARD size_t _prefault_size() const noexcept
   {
+    constexpr size_t scratch_prefault_size{4096};
+    size_t const logical_size = static_cast<size_t>(_capacity);
+    size_t const scratch_size = (logical_size < scratch_prefault_size) ? logical_size : scratch_prefault_size;
+    return logical_size + scratch_size;
+  }
+
+  /** Releases storage from _allocate_storage() */
+  static void _free_storage(std::byte* storage, QUILL_MAYBE_UNUSED size_t mapped_size) noexcept
+  {
+    if (!storage)
+    {
+      return;
+    }
+
 #if defined(_WIN32)
-    _aligned_free(ptr);
+    constexpr unsigned long mem_release{0x8000}; // MEM_RELEASE, which takes a size of 0
+    ::VirtualFree(storage, 0, mem_release);
 #else
-    // Retrieve the size and offset information from the metadata
-    size_t offset;
-    std::memcpy(&offset, static_cast<std::byte*>(ptr) - (2u * sizeof(size_t)), sizeof(offset));
-
-    size_t total_size;
-    std::memcpy(&total_size, static_cast<std::byte*>(ptr) - sizeof(size_t), sizeof(total_size));
-
-    // Calculate the original memory block address
-    void* mem = static_cast<std::byte*>(ptr) - offset;
-
-    ::munmap(mem, total_size);
+    ::munmap(storage, mapped_size);
 #endif
   }
 
@@ -376,14 +529,18 @@ private:
   integer_type const _capacity;
   integer_type const _mask;
   integer_type const _bytes_per_batch;
-  std::byte* const _storage{nullptr};
+  std::byte* _storage{nullptr};
+  size_t _mapped_size{0}; /**< Length to munmap(); only needed when the queue is destroyed */
   HugePagesPolicy const _huge_pages_policy;
 
   QueueProducer<integer_type> _producer;
 
   alignas(QUILL_CACHE_LINE_ALIGNED) std::atomic<integer_type> _atomic_reader_pos{0};
   alignas(QUILL_CACHE_LINE_ALIGNED) integer_type _reader_pos{0};
+  integer_type _last_record_pos{0}; /**< where the last record read starts; _reader_pos if none */
   mutable integer_type _writer_pos_cache{0};
+  bool _keep_last_record{false};
+  bool _prefaulted{false}; /**< set by the constructor that pre-faults, else by the reader, see prefault_with() */
 };
 
 using BoundedSPSCQueue = BoundedSPSCQueueImpl<size_t>;

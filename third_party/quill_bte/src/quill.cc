@@ -99,8 +99,13 @@ module;
   #if !defined(NOMINMAX)
     #define NOMINMAX
   #endif
+  // import std does not provide these Windows runtime declarations.
   #include <io.h>
+  #include <share.h>
   #include <windows.h>
+  #if defined(_MSVC_STL_VERSION)
+    #include <xtimec.h>
+  #endif
 #endif
 #if !defined(__INTEL_COMPILER)
   #if QUILL_HAS_INCLUDE(<x86gprintrin.h>)
@@ -124,6 +129,7 @@ module;
   #endif
   #include <sys/file.h>
   #include <sys/mman.h>
+  #include <sys/stat.h>
   #if QUILL_HAS_INCLUDE(<sys/syscall.h>)
     #include <sys/syscall.h>
   #endif
@@ -158,6 +164,7 @@ import std;
 #include "quill/Backend.h"
 #include "quill/BackendTscClock.h"
 #include "quill/BinaryDataDeferredFormatCodec.h"
+#include "quill/BinaryWriter.h"
 #include "quill/CsvWriter.h"
 #include "quill/DeferredFormatCodec.h"
 #include "quill/DirectFormatCodec.h"
@@ -165,15 +172,20 @@ import std;
 #include "quill/GlobalState.h"
 #include "quill/LogFunctions.h"
 #include "quill/Logger.h"
+#include "quill/MemberwiseCodec.h"
+#include "quill/PcapWriter.h"
 #include "quill/SimpleSetup.h"
 #include "quill/StringRef.h"
 #include "quill/StopWatch.h"
 #include "quill/UserClockSource.h"
 #include "quill/Utility.h"
 #include "quill/filters/Filter.h"
+#include "quill/sinks/BinaryRecord.h"
 #include "quill/sinks/ConsoleSink.h"
 #include "quill/sinks/FileSink.h"
 #include "quill/sinks/JsonSink.h"
+#include "quill/sinks/LogRecord.h"
+#include "quill/sinks/MetricRecord.h"
 #include "quill/sinks/NullSink.h"
 #include "quill/sinks/RotatingFileSink.h"
 #include "quill/sinks/RotatingJsonFileSink.h"

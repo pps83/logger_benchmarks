@@ -1,13 +1,28 @@
 #include "doctest/doctest.h"
 #include "misc/DocTestExtensions.h"
 
+#include "quill/backend/BackendUtilities.h"
 #include "quill/core/BoundedSPSCQueue.h"
 #include "quill/core/QuillError.h"
 
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <thread>
 #include <vector>
+
+#if defined(__linux__)
+  #include <sys/mman.h>
+  #include <unistd.h>
+#elif defined(_WIN32)
+  #define PSAPI_VERSION 2
+  #if !defined(NOMINMAX)
+    #define NOMINMAX
+  #endif
+  #include <windows.h>
+  #include <psapi.h>
+#endif
 
 #if defined(_WIN32) && defined(_MSC_VER) && !defined(__GNUC__)
   #pragma warning(push)
@@ -105,7 +120,7 @@ TEST_CASE("bounded_queue_integer_overflow")
     std::byte* w = buffer.prepare_read();
     REQUIRE(w);
     char result[256];
-    std::memcpy(&result[0], w, static_cast<uint8_t>(to_write.length()) + static_cast<uint8_t>(1));
+    std::memcpy(&result[0], w, to_write.length() + 1u);
     REQUIRE_STREQ(result, to_write.data());
     buffer.finish_read(static_cast<uint8_t>(to_write.length()) + static_cast<uint8_t>(1));
     buffer.commit_read();
@@ -209,6 +224,81 @@ TEST_CASE("bounded_queue_write_after_drain_uses_full_capacity")
   REQUIRE_NE(buffer.prepare_write(4000u), nullptr);
 }
 
+TEST_CASE("bounded_queue_keeps_the_last_record_read")
+{
+  BoundedSPSCQueue buffer{1024u};
+  buffer.keep_last_record();
+  REQUIRE_EQ(buffer.last_record(), nullptr);
+
+  std::byte* first = buffer.prepare_write(512u);
+  REQUIRE_NE(first, nullptr);
+  std::memset(first, 1, 512u);
+  buffer.finish_write(512u);
+  buffer.commit_write();
+
+  REQUIRE_EQ(buffer.prepare_read(), first);
+  buffer.finish_read(512u);
+  buffer.commit_read();
+  REQUIRE_EQ(buffer.prepare_read(), nullptr);
+
+  // The record read keeps its room, and its bytes, until the next one is read
+  REQUIRE_EQ(buffer.last_record(), first);
+  REQUIRE_EQ(buffer.prepare_write(1024u), nullptr);
+  std::byte* second = buffer.prepare_write(512u);
+  REQUIRE_NE(second, nullptr);
+  std::memset(second, 2, 512u);
+  buffer.finish_write(512u);
+  buffer.commit_write();
+  REQUIRE_EQ(buffer.prepare_write(8u), nullptr);
+  REQUIRE_EQ(std::to_integer<int>(first[511]), 1);
+
+  REQUIRE_EQ(buffer.prepare_read(), second);
+  buffer.finish_read(512u);
+  buffer.commit_read();
+  REQUIRE_EQ(buffer.last_record(), second);
+  REQUIRE_NE(buffer.prepare_write(512u), nullptr);
+  REQUIRE_EQ(buffer.prepare_write(1024u), nullptr);
+}
+
+TEST_CASE("bounded_queue_records_start_on_8_byte_boundaries")
+{
+  BoundedSPSCQueue buffer{1024u};
+
+  // Odd record sizes, written and read through more than one lap of the queue
+  for (size_t i = 0; i < 300; ++i)
+  {
+    size_t const record_size = 1u + ((i * 7u) % 61u);
+
+    std::byte* write_buf = buffer.prepare_write(record_size);
+    REQUIRE_NE(write_buf, nullptr);
+    REQUIRE_EQ(reinterpret_cast<uintptr_t>(write_buf) % 8u, 0u);
+    std::memset(write_buf, static_cast<int>(i & 0xFFu), record_size);
+    buffer.finish_write(record_size);
+    buffer.commit_write();
+
+    std::byte* read_buf = buffer.prepare_read();
+    REQUIRE_EQ(read_buf, write_buf);
+    REQUIRE_EQ(read_buf[record_size - 1u], static_cast<std::byte>(i & 0xFFu));
+    buffer.finish_read(record_size);
+    buffer.commit_read();
+
+    REQUIRE_EQ(buffer.bytes_read() % 8u, 0u);
+  }
+
+  REQUIRE_EQ(buffer.prepare_read(), nullptr);
+}
+
+TEST_CASE("bounded_queue_rejects_a_record_that_rounding_up_would_wrap")
+{
+  BoundedSPSCQueue buffer{64u};
+
+  // Rounded up to the record alignment, SIZE_MAX would wrap to 0 and look as if it fits
+  REQUIRE_EQ(buffer.prepare_write(SIZE_MAX), nullptr);
+  REQUIRE_EQ(buffer.prepare_write_reserve_cached(SIZE_MAX).write_buffer, nullptr);
+  REQUIRE_EQ(buffer.prepare_write(65u), nullptr);
+  REQUIRE_NE(buffer.prepare_write(64u), nullptr);
+}
+
 #if !defined(QUILL_NO_EXCEPTIONS)
 TEST_CASE("oversized_capacity_throws_before_allocating")
 {
@@ -216,6 +306,118 @@ TEST_CASE("oversized_capacity_throws_before_allocating")
   REQUIRE_THROWS_AS(BoundedSPSCQueue{oversized_capacity}, quill::QuillError);
 }
 #endif
+
+/***/
+TEST_CASE("bounded_queue_prefaults_the_start_of_its_scratch_space")
+{
+#if !defined(__linux__)
+  return;
+#else
+  // A record that crosses the ring boundary is written to the scratch space after the logical
+  // queue region. The first one must not have to fault the page of that space in
+  constexpr size_t capacity{64u * 1024u};
+  BoundedSPSCQueue buffer{capacity};
+
+  std::byte* const storage = buffer.prepare_write(8u);
+  REQUIRE(storage);
+
+  long const page_size = ::sysconf(_SC_PAGESIZE);
+  REQUIRE_GT(page_size, 0);
+
+  // The last page of the logical queue region
+  unsigned char resident{0};
+  REQUIRE_EQ(
+    ::mincore(storage + capacity - static_cast<size_t>(page_size), static_cast<size_t>(page_size), &resident), 0);
+  REQUIRE_EQ(resident & 1u, 1u);
+
+  // The first page of the scratch space
+  resident = 0;
+  REQUIRE_EQ(::mincore(storage + capacity, static_cast<size_t>(page_size), &resident), 0);
+  REQUIRE_EQ(resident & 1u, 1u);
+#endif
+}
+
+TEST_CASE("bounded_queue_without_prefault_faults_in_only_the_pages_written")
+{
+  constexpr size_t capacity{1024u * 1024u};
+  BoundedSPSCQueue buffer{capacity, quill::HugePagesPolicy::Never, BoundedSPSCQueue::default_reader_store_percent, false};
+
+  std::byte* const storage = buffer.prepare_write(8u);
+  REQUIRE(storage);
+  std::memset(storage, 1, 8u);
+  buffer.finish_write(8u);
+  buffer.commit_write();
+
+  std::byte* const read = buffer.prepare_read();
+  REQUIRE_EQ(read, storage);
+  REQUIRE_EQ(std::to_integer<int>(read[7]), 1);
+  buffer.finish_read(8u);
+  buffer.commit_read();
+
+  // The last page of the logical queue region was never written
+#if defined(__linux__)
+  long const page_size = ::sysconf(_SC_PAGESIZE);
+  REQUIRE_GT(page_size, 0);
+  unsigned char resident{1};
+  REQUIRE_EQ(
+    ::mincore(storage + capacity - static_cast<size_t>(page_size), static_cast<size_t>(page_size), &resident), 0);
+  REQUIRE_EQ(resident & 1u, 0u);
+#elif defined(_WIN32)
+  PSAPI_WORKING_SET_EX_INFORMATION info{};
+  info.VirtualAddress = storage + capacity - 4096u;
+  REQUIRE(::QueryWorkingSetEx(::GetCurrentProcess(), &info, sizeof(info)));
+  REQUIRE_EQ(info.VirtualAttributes.Valid, 0u);
+#endif
+}
+
+#if defined(__linux__) || defined(_WIN32)
+static bool page_is_resident(std::byte* page)
+{
+  #if defined(__linux__)
+  unsigned char resident{0};
+  REQUIRE_EQ(::mincore(page, 1u, &resident), 0);
+  return (resident & 1u) != 0;
+  #else
+  PSAPI_WORKING_SET_EX_INFORMATION info{};
+  info.VirtualAddress = page;
+  REQUIRE(::QueryWorkingSetEx(::GetCurrentProcess(), &info, sizeof(info)));
+  return info.VirtualAttributes.Valid != 0;
+  #endif
+}
+#endif
+
+TEST_CASE("bounded_queue_without_prefault_has_its_pages_faulted_in_by_the_reader")
+{
+  constexpr size_t capacity{1024u * 1024u};
+  BoundedSPSCQueue buffer{capacity, quill::HugePagesPolicy::Never, BoundedSPSCQueue::default_reader_store_percent, false};
+
+  std::byte* const storage = buffer.prepare_write(8u);
+  REQUIRE(storage);
+  std::memset(storage, 1, 8u);
+  buffer.finish_write(8u);
+  buffer.commit_write();
+
+  buffer.prefault_with(fault_pages_in);
+
+  // The record the producer wrote is as it was
+  for (size_t i = 0; i < 8u; ++i)
+  {
+    REQUIRE_EQ(std::to_integer<int>(storage[i]), 1);
+  }
+
+#if defined(__linux__) || defined(_WIN32)
+  // The last page of the logical queue region, and the first page of the scratch space
+  REQUIRE(page_is_resident(storage + capacity - 4096u));
+  REQUIRE(page_is_resident(storage + capacity));
+#endif
+
+  // Once only, and never for a queue the constructor pre-faulted
+  size_t calls{0};
+  buffer.prefault_with([&calls](void*, size_t) { ++calls; });
+  BoundedSPSCQueue prefaulted{64u * 1024u};
+  prefaulted.prefault_with([&calls](void*, size_t) { ++calls; });
+  REQUIRE_EQ(calls, 0u);
+}
 
 TEST_SUITE_END();
 

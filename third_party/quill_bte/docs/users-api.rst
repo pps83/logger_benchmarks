@@ -1,20 +1,23 @@
-.. title:: User's API
+.. title:: API Reference
+
+.. meta::
+   :description: Reference of Quill's public C++ API: Backend, Frontend, Logger, BackendOptions, FrontendOptions, sinks, filters, codecs and the other classes and functions.
 
 User's API
 ==========
 
-Reference for the main public Quill API surface.
-
-Use :doc:`Guides <guides>` and :doc:`Recipes <recipes>` for usage patterns and
-examples. Use this page when you want the main public options, aliases, classes,
-and sink types.
-
-If you generate Doxygen for a downstream project, you can link ``quill::`` API
-types through the published tag file:
+Look up public options, aliases, classes and sinks here. For usage examples, see the :doc:`guides` and
+:doc:`recipes`. To link ``quill::`` types from downstream Doxygen documentation, use the published tag file.
 
 .. code-block:: ini
 
    TAGFILES = https://quillcpp.readthedocs.io/en/latest/quill.tag=https://quillcpp.readthedocs.io/en/latest/
+
+.. contents:: On this page
+   :local:
+   :depth: 1
+   :backlinks: none
+   :class: quill-page-index
 
 Backend Options
 ---------------
@@ -33,6 +36,23 @@ BackendTscClock Class
 
 .. doxygenclass:: BackendTscClock
    :members:
+
+ClockSource Class
+-----------------
+
+.. doxygenclass:: ClockSource
+   :members:
+
+UserClockSource Class
+---------------------
+
+.. doxygenclass:: UserClockSource
+   :members:
+
+Timestamp Types
+---------------
+
+.. doxygenenum:: TimestampType
 
 SignalHandler Options
 ---------------------
@@ -114,6 +134,24 @@ Sink Flush Reasons
 
 .. doxygenenum:: SinkFlushReason
 
+LogRecord Struct
+----------------
+
+.. doxygenstruct:: LogRecord
+   :members:
+
+MetricRecord Struct
+-------------------
+
+.. doxygenstruct:: MetricRecord
+   :members:
+
+BinaryRecord Struct
+-------------------
+
+.. doxygenstruct:: BinaryRecord
+   :members:
+
 Filter Class
 ------------
 
@@ -125,6 +163,11 @@ FileSinkConfig Class
 
 .. doxygenclass:: FileSinkConfig
    :members:
+
+BinaryRecordFraming Enum
+------------------------
+
+.. doxygenenum:: BinaryRecordFraming
 
 FileSink Class
 --------------------
@@ -240,18 +283,12 @@ PrometheusSink Class
 Optional sink for exporting Quill metric samples through ``prometheus-cpp``.
 
 .. doxygenclass:: PrometheusSink
-   :members: PrometheusSink, registry, exposer, exposer_scrape_endpoint, exposer_listening_ports, has_metric, register_counter, register_gauge, register_histogram, register_summary, unregister_metric
+   :members: PrometheusSink, registry, exposer, exposer_scrape_endpoint, exposer_listening_ports, has_metric, register_counter, register_gauge, register_histogram, register_summary, register_counter_family, register_gauge_family, register_histogram_family, register_summary_family, linear_buckets, exponential_buckets, unregister_metric
 
 PrometheusSink::ExposerConfiguration Struct
 -------------------------------------------
 
 .. doxygenstruct:: PrometheusSink::ExposerConfiguration
-   :members:
-
-PrometheusSink::Options Struct
-------------------------------
-
-.. doxygenstruct:: PrometheusSink::Options
    :members:
 
 PrometheusSink::SummaryQuantile Struct
@@ -275,4 +312,16 @@ CsvWriter Class
 ---------------
 
 .. doxygenclass:: CsvWriter
+   :members:
+
+BinaryWriter Class
+------------------
+
+.. doxygenclass:: BinaryWriterImpl
+   :members:
+
+PcapWriter Class
+----------------
+
+.. doxygenclass:: PcapWriterImpl
    :members:

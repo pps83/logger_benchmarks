@@ -44,9 +44,9 @@ public:
   /***/
   LoggerBase(std::string logger_name, std::vector<std::shared_ptr<Sink>> sinks,
              PatternFormatterOptions pattern_formatter_options, ClockSourceType clock_source,
-             UserClockSource* user_clock)
+             UserClockSource* clock)
     : _logger_name(static_cast<std::string&&>(logger_name)),
-      _user_clock(user_clock),
+      _user_clock(clock),
       _clock_source(clock_source),
       _pattern_formatter_options(static_cast<PatternFormatterOptions&&>(pattern_formatter_options))
   {
@@ -81,8 +81,8 @@ public:
   QUILL_NODISCARD UserClockSource* get_user_clock_source() const noexcept { return _user_clock; }
 
   /**
-   * Returns the type of clock source being used.
-   * @return The ClockSourceType enum value representing the current clock source.
+   * Returns the configured clock source. Supplied clock objects report User; their
+   * timestamp_type() reports the timestamp representation to the backend.
    */
   QUILL_NODISCARD ClockSourceType get_clock_source_type() const noexcept { return _clock_source; }
 
@@ -104,11 +104,6 @@ public:
   {
     return _sinks;
   }
-
-  /**
-   * This function sets the logger's validity flag to false, indicating that the logger is no longer valid.
-   */
-  void mark_invalid() { _valid.store(false, std::memory_order_release); }
 
   /**
    * @brief Checks if the logger is valid.
@@ -196,9 +191,21 @@ public:
     return _backend_thread_flag();
   }
 
+  /**
+   * True from the end of the backend worker's initialization until its final drain has finished.
+   * flush_log() and remove_logger_blocking() do not queue a request while it is false.
+   */
+  QUILL_NODISCARD static bool is_backend_running() noexcept
+  {
+    return _backend_running_flag().load(std::memory_order_acquire);
+  }
+
 protected:
   friend class BackendWorker;
   friend class LoggerManager;
+
+  /** Marks the logger as removed. Called by LoggerManager when the logger is removed */
+  void mark_invalid() noexcept { _valid.store(false, std::memory_order_release); }
 
   /***/
   static void set_current_thread_is_backend_thread(bool value) noexcept
@@ -206,19 +213,24 @@ protected:
     _backend_thread_flag() = value;
   }
 
-  // The exported accessor keeps its thread-local state shared with DLL consumers.
-  QUILL_EXPORT static inline bool& _backend_thread_flag() noexcept
+  // The two flags are defined once, in the setup headers: see quill/core/ThreadContextManager.h
+  static bool& _backend_thread_flag() noexcept { return backend_thread_flag(); }
+
+  /***/
+  static void set_backend_running(bool value) noexcept
   {
-    static QUILL_THREAD_LOCAL bool is_backend_thread{false};
-    return is_backend_thread;
+    _backend_running_flag().store(value, std::memory_order_release);
   }
+
+  /***/
+  static std::atomic<bool>& _backend_running_flag() noexcept { return backend_running_flag(); }
 
   // -- frontend access BEGIN --
   std::string _logger_name; /* Set by the frontend once, accessed by the frontend AND backend */
-  UserClockSource* _user_clock{nullptr}; /* A non-owned pointer to a custom timestamp clock, valid only when provided. used by frontend only */
+  UserClockSource* _user_clock{nullptr}; /* Non-owned; read by both frontend and backend. */
   std::atomic<uint32_t> _message_flush_threshold{0};   /* used by frontend only */
   std::atomic<uint32_t> _messages_since_last_flush{0}; /* used by frontend only */
-  ClockSourceType const _clock_source; /* Set once during construction and accessed by the frontend AND backend */
+  ClockSourceType const _clock_source; /* Built-in clock selection or User for a supplied clock object. */
   std::atomic<LogLevel> _log_level{LogLevel::Info}; /* used by frontend only */
   std::atomic<LogLevel> _backtrace_flush_level{LogLevel::None}; /** Updated by the frontend at any time, accessed by the backend */
   std::atomic<bool> _valid{true}; /* Updated by the frontend at any time, accessed by the backend */

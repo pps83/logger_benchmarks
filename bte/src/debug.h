@@ -44,6 +44,17 @@ struct [[maybe_unused]] LeakFinderScopedDisable
 #define HAVE_ASAN 0
 #endif
 
+#if defined(__SANITIZE_THREAD__)
+#define HAVE_TSAN 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define HAVE_TSAN 1
+#endif
+#endif
+#ifndef HAVE_TSAN
+#define HAVE_TSAN 0
+#endif
+
 bool runningOnValgrind();
 
 // ASan and valgrind slow code down many times, so tests cut repetitions that only add more of the same under them

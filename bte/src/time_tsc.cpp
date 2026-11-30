@@ -297,12 +297,23 @@ static long long NOINLINE calcQpcEpochBase()
     base /= FREQ_10MHz;
     return static_cast<long long>(base);
 #elif defined(LINUX_TSC)
-    timespec ts;
-    const long long before = static_cast<long long>(qpc());
-    clock_gettime(CLOCK_REALTIME, &ts);
-    const long long after = static_cast<long long>(qpc());
-    const long long ns = ts.tv_sec * FREQ_1GHz + ts.tv_nsec;
-    return before + (after - before) / 2 - static_cast<long long>(int128_t(ns) * qpcFreq / FREQ_1GHz);
+    // A stop between the two counter reads around the system time puts the clock off by half the stop: the tightest wins
+    long long at = 0, ns = 0, gap = std::numeric_limits<long long>::max();
+    long long before = static_cast<long long>(qpc());
+    for (int i = 0; i < 3; ++i)
+    {
+        timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        const long long after = static_cast<long long>(qpc());
+        if (after - before < gap)
+        {
+            gap = after - before;
+            at = before + gap / 2;
+            ns = ts.tv_sec * FREQ_1GHz + ts.tv_nsec;
+        }
+        before = after;
+    }
+    return at - static_cast<long long>(int128_t(ns) * qpcFreq / FREQ_1GHz);
 #else
     return debug_qpcEpochBase();
 #endif
