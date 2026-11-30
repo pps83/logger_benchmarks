@@ -57,7 +57,7 @@ enum class LogTransition
     SyncLogOpen,    // under the log's lock, before the log file's first open
     SyncLogLocking, // POSIX, a log file opened and not yet locked
     AsyncStart,     // on the LOG that claimed the start, before anything of it
-    AsyncPublished, // LOG sees the logger; LLOG's records don't go to it yet
+    AsyncPublished, // LOG sees the logger running
     AsyncRunning,   // on the logger thread, as Quill's backend is about to run there
     AsyncFirstRead, // on the logger thread, before its first read of the queues
     AsyncEnd,       // the async logger's end, before anything ended
@@ -77,9 +77,11 @@ FIRST_LOG_CODE void writeSyncRepeats(bool endRun);
 // The same for a crash: the statement as written stands for the line, so no formatter and no allocator runs
 void writeSyncRepeatsForCrash();
 
-// Set by the async logger from its start to its end: LLOG's records and flushes go to it
+// Set by the async logger from before main to its end: LLOG's records and flushes go to it
 using LlogRecordSink = void (*)(const unsigned char* record, size_t size);
-FIRST_LOG_CODE void setLlogRedirect(LlogRecordSink sink, void (*flush)());
+void setLlogRedirect(LlogRecordSink sink, void (*flush)());
+// An LLOG's record written synchronously, its repeats counted
+void writeLlogSync(const unsigned char* record, size_t size);
 
 #ifndef NDEBUG
 inline constinit thread_local uint64_t tLogCppCalls = 0;

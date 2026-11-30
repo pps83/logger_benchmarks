@@ -1626,6 +1626,34 @@ TEST_F(LogTest, LineTooBigForTheQueueBeforeTheLoggerReads)
     EXPECT_EQ(count(text, fmtStr(" %-20s queued after the big line\n", "TooBigLine")), 1u);
 }
 
+static void logQueuedThenBig()
+{
+    LOG("queued while the logger starts");
+    LOG("big {}", std::string(20000, 'b'));
+}
+
+// Another thread logs while the starting LOG is held before anything of the start
+static void logWhileStarting(LogTransition transition)
+{
+    if (transition == LogTransition::AsyncStart)
+        std::thread(logQueuedThenBig).join();
+}
+
+// A thread's line too big for its queue, logged before the logger is published, comes after the lines it queued
+TEST_F(LogTest, LineTooBigForTheQueueWhileTheLoggerStarts)
+{
+    EXPECT_EXIT(
+    {
+        setLogQueueCapacity(2 * 1024, 16 * 1024);
+        setLogTransitionHook(logWhileStarting);
+        LOG("starting line");
+        LOG();
+        exit(0);
+    },
+    testing::ExitedWithCode(0), "");
+    EXPECT_TRUE(linesInOrder(logged(), {"queued while the logger starts", "big " + std::string(20000, 'b')}));
+}
+
 static std::atomic<bool> gRaceGo {false};
 
 static void logLinesAtTheGo(int thread, int lines)
@@ -1702,6 +1730,47 @@ TEST_F(LogTest, ThreadsEndingBeforeTheLoggerReadsLoseNoLines)
     EXPECT_EQ(count(text, "after the threads ended"), 1u);
 }
 
+static std::atomic<bool> gHoldLoggerStart {false};
+
+// Before Quill's backend lists the threads' queues for the first time
+static void holdLoggerStart(LogTransition transition)
+{
+    while (transition == LogTransition::AsyncRunning && gHoldLoggerStart.load())
+        std::this_thread::yield();
+}
+
+// Each line twice: its record's count of one, written as the line itself
+static void logLinesOverSeveralQueueBlocks()
+{
+    for (int i = 0; i < 100; ++i)
+    {
+        LOG("long queue line %d", i);
+        LOG("long queue line %d", i);
+    }
+}
+
+// A thread that ends before the logger thread lists its queue writes its own lines, the queue grown over several blocks
+TEST_F(LogTest, ThreadEndingBeforeTheLoggerReadsWritesALongQueue)
+{
+    EXPECT_EXIT(
+    {
+        static_cast<void>(freopen(kNullDevice, "w", stdout)); // keeps the thread's lines out of the test's console
+        setLogQueueCapacity(2 * 1024, 16 * 1024);
+        gHoldLoggerStart.store(true);
+        setLogTransitionHook(holdLoggerStart);
+        std::thread(logLinesOverSeveralQueueBlocks).join();
+        gHoldLoggerStart.store(false);
+        LOG("after the thread ended");
+        exit(0);
+    },
+    testing::ExitedWithCode(0), "");
+    const std::string text = logged();
+    for (int i = 0; i < 100; ++i)
+        EXPECT_EQ(count(text, fmtStr("long queue line %d\n", i)), 2u) << "line " << i;
+    EXPECT_TRUE(linesInOrder(text, {"long queue line 0", "long queue line 50", "long queue line 99"}));
+    EXPECT_EQ(count(text, "after the thread ended"), 1u);
+}
+
 #if defined(_WIN32) || defined(__linux__)
 static size_t pageSize()
 {
@@ -1727,15 +1796,6 @@ static bool pageIsInMemory(const unsigned char* page)
 }
 
 // A thread's first LOG touches only the page it writes; the logger thread faults in the rest ahead of the thread's LOGs
-static std::atomic<bool> gHoldLoggerStart {false};
-
-// Before Quill's backend lists the threads' queues for the first time
-static void holdLoggerStart(LogTransition transition)
-{
-    while (transition == LogTransition::AsyncRunning && gHoldLoggerStart.load())
-        std::this_thread::yield();
-}
-
 TEST_F(LogTest, LoggerThreadFaultsInTheRestOfAThreadsQueue)
 {
     EXPECT_EXIT(

@@ -140,6 +140,12 @@ enum LogMode : unsigned
 };
 inline constexpr unsigned kLogMode = LogFileAppend | LogStdout | LogDebugger;
 
+// 0: no LOG or LLOG is compared with the line before, and no repeat is counted; each is written as a line of its own
+#ifndef LOG_REPEAT_CHECK
+#define LOG_REPEAT_CHECK 1
+#endif
+inline constexpr bool kLogRepeatCheck = LOG_REPEAT_CHECK != 0;
+
 // A line's level where a library reports through log callbacks (IbClient, IBC-native); vLOG writes it as "[WARN] "
 enum class LogLevel : uint8_t { Debug, Info, Warn, Error, Ibc };
 

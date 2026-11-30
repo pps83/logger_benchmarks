@@ -757,6 +757,9 @@ FORCEINLINE uint64_t* repeatCountOf(const unsigned char* record)
 
 FORCEINLINE uint64_t repeatCount(const unsigned char* record)
 {
+    // Without the repeat check nothing writes the count
+    if constexpr (!kLogRepeatCheck)
+        return 0;
 #ifdef __cpp_lib_atomic_ref
     return std::atomic_ref<uint64_t>(*repeatCountOf(record)).load(std::memory_order_relaxed);
 #else
@@ -846,7 +849,8 @@ FORCEINLINE unsigned char* put(unsigned char* at, std::string_view text)
 {
     const uint32_t length = static_cast<uint32_t>(text.size());
     memcpy(at, &length, sizeof(length));
-    memcpy(at + sizeof(length), text.data(), text.size());
+    // Not memcpy: an empty std::string_view's data() may be null, which memcpy may not be given even for 0 bytes
+    std::copy_n(text.data(), text.size(), at + sizeof(length));
     at[sizeof(length) + text.size()] = 0;
     return at + fieldSize(text);
 }
@@ -896,7 +900,8 @@ FORCEINLINE void writeRecord(unsigned char* at, uint64_t time, uint64_t tag, F..
     const uint64_t repeats = 0;
     memcpy(at, &time, sizeof(time));
     memcpy(at + sizeof(time), &tag, sizeof(tag));
-    memcpy(at + 2 * sizeof(uint64_t), &repeats, sizeof(repeats));
+    if constexpr (kLogRepeatCheck)
+        memcpy(at + 2 * sizeof(uint64_t), &repeats, sizeof(repeats));
     at += kRecordHeader;
     ((at = put(at, fields)), ...);
 }
@@ -982,7 +987,7 @@ FORCEINLINE void recordFields(const Site& site, F... fields)
 {
     const uint64_t tag = recordTag(site);
     Writer& writer = *tWriter;
-    if constexpr (!Llog)
+    if constexpr (!Llog && kLogRepeatCheck)
     {
         // Compared first, while the values are still in registers: a repeat costs no timestamp, no room check, no write
         unsigned char* last = lastRecord(writer);

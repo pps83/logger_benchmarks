@@ -420,19 +420,6 @@ static void writeUnreadLine(std::string_view text, double time, std::string_view
     writeLogLine(line, time, logThreadId(), name, false);
 }
 
-// The count of the record before, if it has one
-static void writeUnreadRepeats(const unsigned char* record, double time, std::string_view name)
-{
-    if (record == nullptr)
-        return;
-    if (const uint64_t count = logdetail::repeatCount(record); count != 0)
-    {
-        std::string text;
-        formatRepeatCount(text, count, record);
-        writeUnreadLine(text, time, name);
-    }
-}
-
 // On the thread itself, before the logger thread reads: unread records and their counts; the next LOG repeats none
 static void writeUnread(quill::detail::ThreadContext* context)
 {
@@ -443,13 +430,15 @@ static void writeUnread(quill::detail::ThreadContext* context)
     readThreadName(threadName);
     std::string name = threadName;
     std::string text;
-    const unsigned char* previous = nullptr;
+    // A record's count is written with the next record's time, but formatted before the next read, which may free it
+    std::string repeats;
     for (auto read = queue.prepare_read(); read.read_pos != nullptr; read = queue.prepare_read())
     {
         const auto* record = reinterpret_cast<const unsigned char*>(read.read_pos);
         const double time = recordTime(record);
-        writeUnreadRepeats(previous, time, name);
-        previous = record;
+        if (!repeats.empty())
+            writeUnreadLine(repeats, time, name);
+        repeats.clear();
         uint64_t tag;
         memcpy(&tag, record + sizeof(uint64_t), sizeof(tag));
         queue.finish_read(static_cast<size_t>(formatRecord(record, text) - record));
@@ -457,8 +446,11 @@ static void writeUnread(quill::detail::ThreadContext* context)
             name = text;
         else if (&siteOf(tag) != &kThreadEndSite)
             writeUnreadLine(text, time, name);
+        if (const uint64_t count = logdetail::repeatCount(record); count != 0)
+            formatRepeatCount(repeats, count, record);
     }
-    writeUnreadRepeats(previous, ticksToTime(timeTicks()), name);
+    if (!repeats.empty())
+        writeUnreadLine(repeats, ticksToTime(timeTicks()), name);
     queue.commit_read();
     logdetail::tWriter->last.store(logdetail::kNoRecord, std::memory_order_relaxed);
 }
@@ -561,7 +553,7 @@ static void sendRenamedThreadName(const char* name)
     {
         {
             QueuesLock lock;
-            if (!gLoggerStarted.load(std::memory_order_relaxed) || tQueueEnded)
+            if (gLoggerEnded.load(std::memory_order_relaxed) || tQueueEnded)
                 return;
             if (queueThreadRecord(kThreadNameSite, name))
             {
@@ -730,31 +722,17 @@ static void writeIdleRepeats()
         gCountsWritten.store(countsWanted, std::memory_order_release);
 }
 
+// Before Quill's backend lists the queues, which sets their reader's state: from here on no thread reads its own queue
 static void startReading()
 {
-    if (gLoggerReading.load(std::memory_order_relaxed))
-        return;
-    static constinit bool firstPoll = true;
-    if (firstPoll)
-    {
-        firstPoll = false;
-        logTransition(LogTransition::AsyncFirstRead);
-    }
-    // No thread writes its own queue past the logger's end
-    while (gQueuesLock.test_and_set(std::memory_order_acquire))
-    {
-        if (gLoggerEnded.load(std::memory_order_acquire))
-            return;
-        std::this_thread::yield();
-    }
+    logTransition(LogTransition::AsyncFirstRead);
+    QueuesLock lock;
     gLoggerReading.store(true, std::memory_order_relaxed);
-    gQueuesLock.clear(std::memory_order_release);
 }
 
 static void onLoggerPoll()
 {
     setUpLoggerThread();
-    startReading();
     writeIdleRepeats();
 }
 
@@ -843,13 +821,16 @@ static bool writeOwnQueuedLines()
     return true;
 }
 
-// The thread's queued lines and their counts go first, however long it takes; after endQueue there are none
+// The thread's queued lines and their counts go first, also those queued before the logger is published
 static void writeQueuedLinesFirst()
 {
     if (!gLoggerReading.load(std::memory_order_acquire) && writeOwnQueuedLines())
         return;
-    waitForQueuedLines();
-    waitForPendingCounts();
+    if (const QuillUse use; use && quill::Backend::get_thread_id() != logThreadId())
+    {
+        waitForQueuedLines();
+        waitForPendingCounts();
+    }
 }
 
 // The timestamp and the count aside, an equal record repeats the last one; the tag first, as kNoRecord has no more
@@ -863,12 +844,30 @@ static bool repeatsLast(const logdetail::Writer& writer, const unsigned char* la
            memcmp(last + kArgs, record + kArgs, size - kArgs) == 0;
 }
 
+// Timed again as it is placed: Quill orders the queues' records by time, and making a queue takes up to 200 us
+FIRST_LOG_CODE static void placeRecord(unsigned char* at, const unsigned char* record, size_t size)
+{
+    logdetail::Writer& writer = *logdetail::tWriter;
+    memcpy(at, record, size);
+    const uint64_t time = logdetail::timestamp();
+    memcpy(at, &time, sizeof(time));
+    writer.last.store(at, std::memory_order_relaxed);
+    logdetail::publish(writer, size);
+}
+
 // LLOG's record, built on its caller's stack, goes into the thread's queue as LOG's record would
 static void queueLlogRecord(const unsigned char* record, size_t size)
 {
+    // No LOG claimed the start, so the thread has no queue, and LLOG never starts the logger
+    if (gStartStage.load(std::memory_order_acquire) == StartStage::None)
+    {
+        writeLlogSync(record, size);
+        return;
+    }
+    writeSyncRepeats(true);
     logdetail::Writer& current = *logdetail::tWriter;
     unsigned char* last = logdetail::lastRecord(current);
-    if (repeatsLast(current, last, record, size))
+    if (kLogRepeatCheck && repeatsLast(current, last, record, size))
     {
         logdetail::addRepeat(last);
         return;
@@ -881,10 +880,7 @@ static void queueLlogRecord(const unsigned char* record, size_t size)
         return;
     }
     // reserve gives a thread's first record its queue, and with it its own Writer
-    logdetail::Writer& writer = *logdetail::tWriter;
-    memcpy(at, record, size);
-    writer.last.store(at, std::memory_order_relaxed);
-    logdetail::publish(writer, size);
+    placeRecord(at, record, size);
 }
 
 static void decodeRecord(std::byte*& data, quill::DynamicFormatArgStore& store, quill::detail::ThreadContext& context,
@@ -894,7 +890,12 @@ static void decodeRecord(std::byte*& data, quill::DynamicFormatArgStore& store, 
 class AsyncLog
 {
 public:
-    AsyncLog() = default;
+    // From before main: a thread that queued LOGs while the logger starts queues its LLOGs and renames too, in order
+    AsyncLog()
+    {
+        setLlogRedirect(queueLlogRecord, flushAsyncLog);
+        setThreadNameListener(sendRenamedThreadName);
+    }
 
     // On the LOG that claimed the start: only what the next LOGs need, and the thread, which does the rest
     FIRST_LOG_CODE void start()
@@ -904,12 +905,9 @@ public:
         static_cast<void>(fmtStr("%f", 0.0));
 #endif
         logTransition(LogTransition::AsyncStart);
-        // Before the redirect, so an LLOG on this thread finds the logger running instead of starting it again
         gLoggerStarted.store(true, std::memory_order_release);
         logTransition(LogTransition::AsyncPublished);
-        setLlogRedirect(queueLlogRecord, flushAsyncLog);
         setCrashHooks();
-        setThreadNameListener(sendRenamedThreadName);
         // Tried for a second: a thread fails to start mostly for want of memory, which comes back
         constexpr int kAttempts = 100;
         for (int attempt = 1;; ++attempt)
@@ -958,6 +956,8 @@ public:
         options.check_backend_singleton_instance = false; // checked by startOnLoggerThread
         options.check_printable_char = {};                // a line keeps its tabs and newlines
         options.raw_rdtsc_timestamps = kRawTimestamps;
+        // No wait for records a few us late, nor a warning line about them: each line carries its own time
+        options.log_timestamp_ordering_grace_period = std::chrono::microseconds {0};
         options.error_notifier = reportQuillError;
         options.backend_worker_on_poll_begin = onLoggerPoll;
         options.compact_decoder = decodeRecord;
@@ -984,6 +984,7 @@ public:
         options.compact_logger =
             Frontend::create_or_get_logger("log", sink, quill::PatternFormatterOptions {"%(message)"});
         logTransition(LogTransition::AsyncRunning);
+        startReading();
         gStartStage.store(StartStage::Running, std::memory_order_release);
     }
 
@@ -1011,13 +1012,11 @@ public:
             QueuesLock lock;
             closeQueues();
             holding = threadsHoldingQueues();
-            // False after a failed start, which installed none of these
+            setLlogRedirect(nullptr, nullptr);
+            setThreadNameListener(nullptr);
+            // False after a failed start, which installed no crash hooks
             if (gLoggerStarted.exchange(false))
-            {
-                setThreadNameListener(nullptr);
-                setLlogRedirect(nullptr, nullptr);
                 unsetCrashHooks();
-            }
         }
         // Unlocked: a Windows thread ending meanwhile holds the loader lock, which the logger thread needs to end
         if (stage == StartStage::Running && !processExiting())
@@ -1127,16 +1126,13 @@ void flushAsyncLog()
     if (syncLogStopped() || processExiting())
         return;
     writeSyncRepeats(false);
-    if (const QuillUse use; use)
+    if (const QuillUse use; use && waitForFirstRead())
     {
-        if (waitForFirstRead())
-        {
-            waitForQueuedLines();
-            waitForPendingCounts();
-        }
-        else
-            writeQueuedLinesFirst();
+        waitForQueuedLines();
+        waitForPendingCounts();
     }
+    else
+        writeQueuedLinesFirst();
     flushSyncLog();
 }
 
@@ -1190,10 +1186,7 @@ FIRST_LOG_CODE void logdetail::submitRecord(const unsigned char* record, size_t 
         return;
     }
     // reserve gives a thread's first record its queue, and with it its own Writer
-    Writer& writer = *tWriter;
-    memcpy(at, record, size);
-    writer.last.store(at, std::memory_order_relaxed);
-    publish(writer, size);
+    placeRecord(at, record, size);
 }
 
 void logdetail::writeSync(const unsigned char* record)
@@ -1205,8 +1198,7 @@ void logdetail::writeSync(const unsigned char* record)
     // The thread's next record comes after this line, so it is no repeat of a record queued before it
     if (tWriter->last.load(std::memory_order_relaxed) != kNoRecord)
         tWriter->last.store(kNoRecord, std::memory_order_relaxed);
-    if (const QuillUse use; use && quill::Backend::get_thread_id() != logThreadId())
-        writeQueuedLinesFirst();
+    writeQueuedLinesFirst();
     uint64_t tag;
     memcpy(&tag, record + sizeof(uint64_t), sizeof(tag));
     std::string text;

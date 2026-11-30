@@ -641,7 +641,7 @@ static constinit std::atomic<void (*)()> gLlogFlush {nullptr};
 static constinit std::atomic<long long> gRepeatQuietMs {kRepeatCountQuietMs};
 static constinit std::atomic<long long> gRepeatMaxMs {kRepeatCountMaxMs};
 
-FIRST_LOG_CODE void setLlogRedirect(LlogRecordSink sink, void (*flush)())
+void setLlogRedirect(LlogRecordSink sink, void (*flush)())
 {
     gLlogFlush.store(flush, std::memory_order_release);
     gLlogSink.store(sink, std::memory_order_release);
@@ -754,7 +754,7 @@ void writeSyncRepeatsForCrash()
 static void writeLlogRecord(const unsigned char* record, size_t size)
 {
     SyncRepeats& repeats = tSyncRepeats;
-    if (!tSyncRepeatsEnded)
+    if (kLogRepeatCheck && !tSyncRepeatsEnded)
     {
         thread_local SyncRepeatsAtExit atExit;
         static_cast<void>(atExit);
@@ -777,7 +777,7 @@ static void writeLlogRecord(const unsigned char* record, size_t size)
     std::string text;
     formatRecord(record, text);
     logSync(timeTicks(), text);
-    if (!tSyncRepeatsEnded && size <= sizeof(repeats.last))
+    if (kLogRepeatCheck && !tSyncRepeatsEnded && size <= sizeof(repeats.last))
     {
         memcpy(repeats.last, record, size);
         repeats.size = size;
@@ -797,10 +797,14 @@ void logdetail::submitLlog(const unsigned char* record, size_t size)
     }
     if (const LlogRecordSink sink = gLlogSink.load(std::memory_order_acquire))
     {
-        writeSyncRepeats(true);
         sink(record, size);
         return;
     }
+    writeLlogSync(record, size);
+}
+
+void writeLlogSync(const unsigned char* record, size_t size)
+{
     // ExitProcess may have ended the log lock's holder where it stood
     if (processExiting())
         return;
