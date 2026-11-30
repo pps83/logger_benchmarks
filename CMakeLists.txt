@@ -67,6 +67,8 @@ set(BTE_BUILD_DIR "" CACHE PATH "backtest-engine CMake build directory holding l
 # A machine with fewer than 6 cores: "BENCH_BACKEND_CPU=1;BENCH_ONE_THREAD"
 set(LB_BENCH_DEFINITIONS "" CACHE STRING "Compile definitions for every benchmark")
 add_compile_definitions(${LB_BENCH_DEFINITIONS})
+# Off: no Boost download and b2 build, which take long and fail on Windows; its benchmarks are then not built
+option(LB_BOOST_LOG "Configure Boost.Log" ON)
 
 # Loggers that read the TSC with x86 instructions only, fmtlog through MSVC's __rdtsc; their benchmarks need the target
 if (LB_MINIMAL)
@@ -93,7 +95,9 @@ else ()
         logger_benchmarks_add_xtr()
     endif ()
     logger_benchmarks_add_bqlog()
-    logger_benchmarks_add_boost_log()
+    if (LB_BOOST_LOG)
+        logger_benchmarks_add_boost_log()
+    endif ()
 endif ()
 
 if (LB_MINIMAL)

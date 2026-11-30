@@ -219,6 +219,7 @@ target_compile_definitions(${TARGET_NAME} PRIVATE BENCH_INT_INT_LARGESTR)
 target_link_libraries(${TARGET_NAME} PRIVATE bqlog Threads::Threads)
 
 # Boost.Log
+if (TARGET boost_log)
 set(TARGET_NAME benchmark_boost_log_call_site_latency_int_int_double)
 add_executable(${TARGET_NAME})
 target_sources(${TARGET_NAME} PRIVATE benchmark_boost_log_call_site_latency.cpp)
@@ -236,3 +237,4 @@ add_executable(${TARGET_NAME})
 target_sources(${TARGET_NAME} PRIVATE benchmark_boost_log_call_site_latency.cpp)
 target_compile_definitions(${TARGET_NAME} PRIVATE BENCH_VECTOR_LARGESTR)
 target_link_libraries(${TARGET_NAME} PRIVATE boost_log Threads::Threads)
+endif ()
