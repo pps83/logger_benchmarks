@@ -7,88 +7,76 @@ All repo helper scripts live under `tools/`.
 ## bte
 
 bte is backtest-engine's `LOG` (`bte/` is a copy made by `tools/sync_bte.py`). It is built on a modified Quill
-(`third_party/quill_bte`, pps83/quill): it keeps Quill's backend thread and queues and replaces Quill's front end.
-- A LOG's code is generated inline at the call site and writes the record straight into the thread's queue. It calls
-  into the logger's .cpp only for a thread's first LOG and when the queue needs room; backtest-engine's tests check
-  the disassembly of the Release builds for that.
+(`third_party/quill_bte`, pps83/quill, based on upstream v14.0.0): it keeps Quill's backend thread and queues and
+replaces Quill's front end.
+- A LOG's code is generated inline at the call site and writes the record straight into the thread's queue. Numbers
+  and string literals cost no call; a literal is stored as its address, with no copy and no length taken.
+  backtest-engine's tests check the disassembly of the Release builds for that.
+- Text that is not a literal (a `std::string`) costs one call: the call site passes its pointer and size to one
+  shared function that copies it. This keeps the call site small, for 1 to 2 ns more than Quill, which copies the text
+  inline.
 - The call site is optimized for size (the last table below).
-- A line equal to its thread's previous one is counted, not written again.
+- bte counts a line equal to its thread's previous one instead of writing it again. No other logger here does that,
+  so the benchmarks build bte without it (`DISABLE_LOG_REPEAT_CHECK`).
 
 The fork adds to Quill what bte needs: compact records, raw TSC timestamps, a hook run as the backend thread starts,
 and a faster first log (queue memory from VirtualAlloc on Windows, its pages faulted in by the backend thread).
 
 ## Results: Windows, MSVC
 
-Measured 2026-12-04 on a Windows 11 laptop with 8 logical processors, MSVC 14.52, Release. bte is backtest-engine's
-LOG, "Quill fork" is the Quill it is built on (pps83/quill 5fbeb100), Quill is upstream. Each row is the median of 3
-runs, the loggers run in turns. Iyengar NanoLog and BqLog do not build with MSVC here; PlatformLab NanoLog, Reckless
-and XTR are built only on Linux; Boost.Log was not built (`LB_BOOST_LOG`).
+Measured 2026-12-04 on an idle Windows 11 laptop with 8 logical processors, MSVC 14.52, Release. Quill is upstream
+and unmodified: v14.0.0, the newest release (`quill/`), and v13.0.0 (`third_party/quill_v13`), both with their default
+unbounded queues. Iyengar NanoLog and BqLog do not build with MSVC here; PlatformLab NanoLog, Reckless and XTR are
+built only on Linux; Boost.Log was not built (`LB_BOOST_LOG`).
 
-Caller thread latency in nanoseconds (`benchmarks/call_site_latency`), two ints and a double:
+The benchmarks log three lines. The first two are upstream's; the third has a string literal, which upstream does not
+measure:
+- int, int, double: `"Logging int: {}, int: {}, double: {}", i, j, d`
+- int, int, std::string: `"Logging int: {}, int: {}, string: {}", i, j, s`, where `s` is a 41 to 44 character
+  `std::string`
+- int, int, literal: `"Logging int: {}, int: {}, literal: {}", i, j, "Lorem ipsum dolor sit amet, consectetur
+  adipiscing elit"`
 
-| Logger | Threads | 50th | 75th | 90th | 95th | 99th | 99.9th |
-|--------|---------|------|------|------|------|------|--------|
-| bte | 1 | 9 | 9 | 10 | 13 | 32 | 469 |
-| Quill fork, unbounded | 1 | 9 | 9 | 11 | 14 | 62 | 179 |
-| Quill, unbounded | 1 | 9 | 10 | 11 | 14 | 49 | 175 |
-| Quill, bounded | 1 | 9 | 10 | 10 | 13 | 50 | 420 |
-| fmtlog | 1 | 11 | 12 | 14 | 20 | 64 | 332 |
-| MS BinLog | 1 | 23 | 26 | 32 | 37 | 82 | 321 |
-| spdlog | 1 | 546 | 605 | 717 | 806 | 1184 | 1742 |
-| g3log | 1 | 2355 | 2443 | 2583 | 3218 | 4126 | 8378 |
-| bte | 4 | 18 | 19 | 23 | 25 | 45 | 346 |
-| Quill fork, unbounded | 4 | 16 | 17 | 19 | 22 | 48 | 497 |
-| Quill, unbounded | 4 | 19 | 20 | 26 | 38 | 78 | 492 |
-| Quill, bounded | 4 | 19 | 20 | 21 | 23 | 42 | 420 |
-| fmtlog | 4 | 25 | 26 | 28 | 30 | 60 | 497 |
-| MS BinLog | 4 | 39 | 45 | 52 | 68 | 145 | 1339 |
-| spdlog | 4 | 901 | 992 | 1105 | 1316 | 2228 | 4712 |
-| g3log | 4 | 3767 | 4127 | 4599 | 5045 | 6221 | 19474 |
+`i` and `j` change on every call, so no line equals the one before it.
 
-Two ints and a large string:
+Caller thread latency (`benchmarks/call_site_latency`): the time a thread spends in one log call. Each thread logs a
+batch of calls, waits, and logs the next batch. Each cell: p50 / p99 in ns, with 1 thread, then with 4 threads; each
+number is the median of 3 runs, the loggers run in turns.
 
-| Logger | Threads | 50th | 75th | 90th | 95th | 99th | 99.9th |
-|--------|---------|------|------|------|------|------|--------|
-| bte | 1 | 15 | 17 | 20 | 25 | 41 | 356 |
-| Quill fork, unbounded | 1 | 13 | 13 | 15 | 19 | 41 | 166 |
-| Quill, unbounded | 1 | 13 | 14 | 16 | 18 | 34 | 162 |
-| Quill, bounded | 1 | 13 | 14 | 16 | 21 | 35 | 319 |
-| fmtlog | 1 | 15 | 16 | 22 | 27 | 39 | 516 |
-| MS BinLog | 1 | 32 | 38 | 45 | 49 | 100 | 614 |
-| spdlog | 1 | 533 | 635 | 774 | 876 | 1110 | 1844 |
-| g3log | 1 | 1909 | 1953 | 2013 | 2087 | 2989 | 6539 |
-| bte | 4 | 28 | 31 | 34 | 39 | 87 | 392 |
-| Quill fork, unbounded | 4 | 25 | 27 | 29 | 34 | 55 | 289 |
-| Quill, unbounded | 4 | 28 | 30 | 33 | 38 | 53 | 325 |
-| Quill, bounded | 4 | 27 | 29 | 32 | 36 | 51 | 342 |
-| fmtlog | 4 | 31 | 33 | 36 | 39 | 53 | 408 |
-| MS BinLog | 4 | 46 | 51 | 58 | 74 | 143 | 1194 |
-| spdlog | 4 | 848 | 930 | 1055 | 1259 | 2139 | 4613 |
-| g3log | 4 | 2947 | 3290 | 3587 | 3928 | 4885 | 14925 |
+| Logger | int, int, double | int, int, std::string | int, int, literal |
+|---|---|---|---|
+| bte | 8/27 · 16/41 | 14/41 · 25/60 | 8/27 · 16/36 |
+| Quill v14.0.0 | 9/30 · 17/68 | 12/31 · 23/51 | 22/72 · 42/97 |
+| Quill v13.0.0 | 10/28 · 19/52 | 13/34 · 27/54 | 23/65 · 47/96 |
+| fmtlog | 11/40 · 24/58 | 14/36 · 30/57 | 13/38 · 27/59 |
+| MS BinLog | 24/83 · 38/128 | 35/98 · 45/127 | 28/236 · 42/135 |
+| spdlog | 546/1170 · 901/2331 | 528/1125 · 843/2025 | 518/986 · 866/2284 |
+| g3log | 2327/3908 · 3722/6311 | 1880/3080 · 2878/4277 | 1933/3286 · 3044/7992 |
 
-A thread's first log call in microseconds (`benchmarks/first_log`, 50 processes for each row; the median over all
-threads):
+A thread's first log call in microseconds (`benchmarks/first_log`): the call sets up the thread's queue. 50 processes
+for each column; the median over all threads.
 
 | Logger | 1 thread | 4 threads | 16 threads | A later thread's first log |
 |--------|----------|-----------|------------|----------------------------|
-| bte | 44.5 | 27.7 | 89.6 | 5.9 |
-| Quill fork | 603.5 | 735.5 | 990.9 | 16.9 |
-| Quill | 1874.4 | 2034.3 | 2449.9 | 91.0 |
-| fmtlog | 321.6 | 454.0 | 767.0 | 156.2 |
+| bte | 63.5 | 30.4 | 84.5 | 6.9 |
+| Quill v14.0.0 | 819.1 | 937.5 | 1290.5 | 73.7 |
+| Quill v13.0.0 | 1947.9 | 2053.6 | 2330.6 | 74.7 |
+| fmtlog | 367.3 | 496.3 | 964.5 | 173.3 |
 
-The code of one log call of an int and a `uint64_t`, in a function of its own (`benchmarks/call_site_size`, the
-`call_site_size` target): its bytes, instructions, conditional branches, and the functions it can call, each counted
-once. fmtlog, spdlog and g3log call out on every log.
+Code size of a call site (`benchmarks/call_site_size`, the `call_site_size` target): each line in a function of its
+own, compiled for Release with no security cookie, stack protector or control-flow guard. Each cell: bytes / conditional
+branches / functions it can call, each counted once. bte's one call is taken only when the queue has no room (and, for
+the `std::string`, the copy); spdlog formats the line on the calling thread, in the function it calls.
 
-| Logger | Bytes | Instructions | Branches | Calls |
-|--------|-------|--------------|----------|-------|
-| bte | 222 | 61 | 4 | 1 |
-| Quill fork | 266 | 57 | 6 | 2 |
-| Quill | 424 | 107 | 12 | 2 |
-| fmtlog | 170 | 41 | 3 | 2 |
-| MS BinLog | 1822 | 330 | 16 | 19 |
-| spdlog | 111 | 23 | 0 | 1 |
-| g3log | 223 | 47 | 1 | 7 |
+| Logger | int, int, double | int, int, std::string | int, int, literal |
+|---|---|---|---|
+| bte | 151 / 1 / 1 | 61 / 1 / 1 | 164 / 1 / 1 |
+| Quill v14.0.0 | 296 / 6 / 2 | 462 / 9 / 4 | 730 / 13 / 9 |
+| Quill v13.0.0 | 457 / 12 / 2 | 530 / 14 / 3 | 799 / 18 / 8 |
+| fmtlog | 191 / 3 / 2 | 215 / 4 / 3 | 205 / 3 / 2 |
+| MS BinLog | 1906 / 16 / 18 | 1998 / 18 / 19 | 2017 / 16 / 18 |
+| spdlog | 125 / 0 / 1 | 115 / 0 / 1 | 122 / 0 / 1 |
+| g3log | 241 / 1 / 6 | 225 / 2 / 6 | 225 / 1 / 5 |
 
 ## Quick Start
 
