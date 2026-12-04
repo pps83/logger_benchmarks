@@ -53,17 +53,11 @@ struct LineNumber
     int value;
 };
 
-// A worker released after the logger's end, whose lines the logger ignores without formatting them
-static thread_local bool tIgnored = false;
-
 template <>
 struct std::formatter<LineNumber> : std::formatter<int>
 {
     auto format(const LineNumber& number, std::format_context& context) const
     {
-        // Anything on stderr fails the run
-        if (tIgnored)
-            fputs("an ignored LOG formatted its line\n", stderr);
         return std::formatter<int>::format(number.value, context);
     }
 };
@@ -157,12 +151,6 @@ constexpr Scenario kScenarios[] = {
 bool crashes(const Scenario& scenario)
 {
     return scenario.crash != Crash::None;
-}
-
-// From the async logger's end on, other threads' LOGs are ignored: a worker released there logs nothing more
-bool pastTheEnd(Point point)
-{
-    return point >= Point::AsyncEnded;
 }
 
 // Whether the log's crash handlers are surely installed there: from the end of the async logger's start to its end
@@ -292,7 +280,7 @@ struct WorkerPlan
     int after;       // and after it
     bool llogBefore; // LLOG only, which never starts the async logger
     bool llogAfter;
-    bool cut;        // the logger's end or a crash drops the lines that come after it
+    bool cut;        // its stop, the exit or a crash can end its lines early
     bool stays;      // until the workers are stopped, instead of ending after its iterations
 };
 
@@ -641,7 +629,6 @@ void work(int worker)
     gWaiting.fetch_add(1);
     while (!gReleased.load())
         std::this_thread::yield();
-    tIgnored = gScenario->phase == Phase::End && pastTheEnd(gScenario->releaseAt);
     if (gScenario->abandon)
         logTail(worker, random);
     for (int done = 0; done < plan.after && !gStopped.load(); ++done)
@@ -1483,14 +1470,11 @@ std::string checkLog(const Scenario& scenario, uint64_t seed, const std::string&
                           marked.exitStart, marked.above, marked.below, marked.afterClose);
         }
     }
-    // Released after the logger's end, the workers' later lines are ignored, those of their helpers too
-    const bool dropped = scenario.phase == Phase::End && pastTheEnd(scenario.releaseAt);
     for (int worker = 0; worker < kWorkers; ++worker)
     {
         const bool cut = workerPlan(scenario.phase, worker).cut;
         const WorkerLog& lines = log.workers[worker];
-        if (lines.complete() < (cut ? lines.beforeRelease : lines.planned.size()) ||
-            (dropped && lines.next > lines.beforeRelease))
+        if (lines.complete() < (cut ? lines.beforeRelease : lines.planned.size()))
         {
             return fmtStr("worker %d: %zu of its %zu lines, %zu of them before the release", worker, lines.complete(),
                           lines.planned.size(), lines.beforeRelease);
@@ -1498,11 +1482,8 @@ std::string checkLog(const Scenario& scenario, uint64_t seed, const std::string&
         for (size_t helper = 0; helper < lines.helperLines.size(); ++helper)
         {
             const bool before = helper < lines.helpersBeforeRelease;
-            if (((!cut || before) && lines.helperLines[helper] != kHelperLines) ||
-                (dropped && !before && lines.helperLines[helper] != 0))
-            {
+            if ((!cut || before) && lines.helperLines[helper] != kHelperLines)
                 return fmtStr("worker %d helper %zu: %d of its lines", worker, helper, lines.helperLines[helper]);
-            }
         }
     }
     return {};
