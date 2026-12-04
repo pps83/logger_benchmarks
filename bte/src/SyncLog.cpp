@@ -2,7 +2,6 @@
 #include "DestructionManager.h"
 #include "sysutil.h"
 #include "date.h"
-#include "quill/core/Rdtsc.h"
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
@@ -10,17 +9,11 @@
 #include <algorithm>
 #include <atomic>
 #include <charconv>
-#include <chrono>
 #include <string_view>
 #include <thread>
 #if defined(_WIN32) || defined(__CYGWIN__)
 #include "GetProcAddr.h"
 #include <windows.h>
-#endif
-#if defined(__linux__)
-#include <sys/syscall.h>
-#elif defined(__APPLE__)
-#include <pthread.h>
 #endif
 #ifdef _WIN32
 #include <share.h>
@@ -45,21 +38,6 @@ static const char* logFileName()
     return (envName && envName[0]) ? envName : kLogFileName;
 }
 
-FIRST_LOG_CODE uint32_t logThreadId()
-{
-#if defined(_WIN32) || defined(__CYGWIN__)
-    return GetCurrentThreadId();
-#elif defined(__linux__)
-    return static_cast<uint32_t>(syscall(SYS_gettid));
-#elif defined(__APPLE__)
-    uint64_t id = 0;
-    pthread_threadid_np(nullptr, &id);
-    return static_cast<uint32_t>(id);
-#else
-    return 0;
-#endif
-}
-
 // Plain statics, still usable during static destruction
 static constinit std::atomic_flag gLogLock;
 static constinit FILE* gLogFile = nullptr;
@@ -68,9 +46,8 @@ static constinit char gFallbackFile[4096] = {}; // the file this process logs to
 static constexpr bool kAppendLogFile = (kLogMode & LogFileAppend) != 0;
 static constexpr long long kLogFileMaxBytes = 100LL * 1024 * 1024; // an appended file past it is moved aside
 static constinit std::atomic<LogLineHook> gLogLineHook {nullptr};
-static constinit bool gLogClosed = false; // under the log's lock
+static constinit std::atomic<bool> gLogClosed {false}; // set under the log's lock
 static constinit std::atomic<bool> gWrittenSinceFlush {false};
-static constinit std::atomic<uint32_t> gStoppedBy {0}; // the thread that ran stopSyncLog
 static constinit std::atomic<LogTransitionHook> gLogTransitionHook {nullptr};
 
 #if defined(_WIN32) || defined(__CYGWIN__)
@@ -106,43 +83,55 @@ FIRST_LOG_CODE void readThreadName(char (&name)[kThreadNameWidth + 1])
 }
 
 // Taken once, so log times stay monotonic across clock and daylight saving changes
-static double localTimeOffset()
+static long long localTimeOffsetSeconds()
 {
     static constinit bool known = false;
-    static constinit double offset = 0;
+    static constinit long long offset = 0;
     if (!known)
     {
-        const time_t now = time(nullptr);
-        tm local {};
-        tm utc {};
-        localtime_r(&now, &local);
-        gmtime_r(&now, &utc);
-        int days = local.tm_yday - utc.tm_yday;
-        if (local.tm_year != utc.tm_year)
-            days = local.tm_year > utc.tm_year ? 1 : -1;
-        offset = days * 86400.0 + (local.tm_hour - utc.tm_hour) * 3600.0 + (local.tm_min - utc.tm_min) * 60.0;
+        offset = localTimeOffset(time(nullptr));
         known = true;
     }
     return offset;
 }
 
-// "2026-10-14 23:41:07.123   12345 IbClient             ", right-aligned to end at kLogPrefixSize
-static size_t printLogPrefix(char* line, double epochSeconds, uint32_t threadId, std::string_view threadName)
+LogThreadText::LogThreadText(uint32_t threadId, std::string_view threadName) : id(threadId)
 {
-    const long long ms = static_cast<long long>((epochSeconds + localTimeOffset()) * 1000);
-    const long long seconds = ms / 1000;
-    const std::chrono::year_month_day date {std::chrono::sys_days {std::chrono::days {seconds / 86400}}};
-    const int secondOfDay = static_cast<int>(seconds % 86400);
-    const int nameLength = static_cast<int>(std::min(threadName.size(), kThreadNameWidth));
-    char prefix[kLogPrefixSize + 16];
-    int length = snprintf(prefix, sizeof(prefix), "%04d-%02u-%02u %02d:%02d:%02d.%03d %7u %-*.*s ", int(date.year()),
-                          unsigned(date.month()), unsigned(date.day()), secondOfDay / 3600, secondOfDay / 60 % 60,
-                          secondOfDay % 60, static_cast<int>(ms % 1000), threadId, static_cast<int>(kThreadNameWidth),
-                          nameLength, threadName.data());
-    if (length < 0 || length > static_cast<int>(kLogPrefixSize))
-        length = 0;
-    memcpy(line + kLogPrefixSize - length, prefix, static_cast<size_t>(length));
-    return kLogPrefixSize - static_cast<size_t>(length);
+    memset(text, ' ', sizeof(text));
+    char* at = text + sizeof(text) - 2 - kThreadNameWidth;
+    const char* idEnd = at;
+    do
+    {
+        *--at = static_cast<char>('0' + threadId % 10);
+        threadId /= 10;
+    } while (threadId != 0);
+    const size_t digits = static_cast<size_t>(idEnd - at);
+    size = static_cast<uint8_t>(1 + std::max<size_t>(digits, 7) + 1 + kThreadNameWidth + 1);
+    setName(threadName);
+}
+
+void LogThreadText::setName(std::string_view threadName)
+{
+    nameLength = static_cast<uint8_t>(std::min(threadName.size(), kThreadNameWidth));
+    char* at = text + sizeof(text) - 1 - kThreadNameWidth;
+    memcpy(at, threadName.data(), nameLength);
+    memset(at + nameLength, ' ', kThreadNameWidth - nameLength);
+}
+
+void LogLinePrefix::setMinute(long long ms)
+{
+    const long long inMinute = ms % kMsInMinute;
+    minuteStartMs = ms - (inMinute < 0 ? inMinute + kMsInMinute : inMinute);
+    formatDateTimeMs(minuteText, minuteStartMs);
+}
+
+// Under the log's lock
+static constinit LogLinePrefix gLinePrefix;
+
+// line: kLogPrefixSize bytes; returns where in them the prefix starts
+static size_t printLogPrefix(char* line, long long epochMicro, const LogThreadText& thread)
+{
+    return gLinePrefix.write(line, epochMicro / 1000 + localTimeOffsetSeconds() * 1000, thread);
 }
 
 static constinit thread_local bool tHoldsLogLock = false;
@@ -261,10 +250,10 @@ static bool asideName(const char* name, const char* firstBytes, size_t length, t
 }
 
 // "log.txt" gives "log-20261021-094011-1234.txt" beside it: this run's first line's time, then the process's id
-static bool setFallbackFile(const char* name, double epochSeconds)
+static bool setFallbackFile(const char* name, long long epochMicro)
 {
     char prefix[kLogPrefixSize];
-    const size_t start = printLogPrefix(prefix, epochSeconds, 0, "");
+    const size_t start = printLogPrefix(prefix, epochMicro, LogThreadText(0, ""));
     char stamp[16];
     char suffix[48];
     if (stampOfLine(prefix + start, kLogPrefixSize - start, stamp))
@@ -403,21 +392,49 @@ static void appendExecutablePath(std::string& out)
 #endif
 }
 
-// Under the log's lock: the first line of the process's run in the file, at its first line's time
-static void writeRunStart(double epochSeconds)
+// The run's start line, made as the file opens; a file opened ahead of the first line waits to take that line's time.
+// Plain data: lines are written past the static destructors, until DestructionManager closes the log
+struct RunStart
+{
+    char line[kLogPrefixSize + 4096];
+    size_t size; // 0: none waits
+    long long openedAt; // in microseconds since 1970
+    uint32_t threadId;
+    char threadName[kThreadNameWidth + 1];
+};
+
+static constinit RunStart gRunStart {}; // under the log's lock
+
+// A first line logged longer than this before the file opened gives the start line the time of the open instead
+static constexpr long long kRunStartMaxEarlierMicro = 10 * 1000000LL;
+
+// Under the log's lock: by the thread that opens the file
+static void makeRunStart(long long openedAt)
 {
     std::string line(kLogPrefixSize, ' ');
     line += "==== log start, pid " + std::to_string(currentProcessId()) + ": ";
     appendExecutablePath(line);
+    line.resize(std::min(line.size(), sizeof(gRunStart.line) - 1));
     line += '\n';
-    char threadName[kThreadNameWidth + 1];
-    readThreadName(threadName);
-    const size_t start = printLogPrefix(line.data(), epochSeconds, logThreadId(), threadName);
-    fwrite(line.data() + start, 1, line.size() - start, gLogFile);
+    memcpy(gRunStart.line, line.data(), line.size());
+    gRunStart.size = line.size();
+    gRunStart.openedAt = openedAt;
+    gRunStart.threadId = currentThreadId();
+    readThreadName(gRunStart.threadName);
+}
+
+// Under the log's lock
+static void writeRunStart(long long firstLineAt)
+{
+    const bool longBefore = gRunStart.openedAt - firstLineAt > kRunStartMaxEarlierMicro;
+    const long long at = longBefore ? gRunStart.openedAt : firstLineAt;
+    const size_t start = printLogPrefix(gRunStart.line, at, LogThreadText(gRunStart.threadId, gRunStart.threadName));
+    fwrite(gRunStart.line + start, 1, gRunStart.size - start, gLogFile);
+    gRunStart.size = 0;
 }
 
 // Under the log's lock; a file another process holds stays that process's, and this one logs to a file beside it
-static void openLogFile(double epochSeconds)
+static void openLogFile(long long epochMicro, bool ahead)
 {
 #ifdef _WIN32
     if constexpr (kAppendLogFile)
@@ -425,7 +442,7 @@ static void openLogFile(double epochSeconds)
 #endif
     bool held = false;
     gLogFile = openExclusively(logFileName(), held, true);
-    if (held && setFallbackFile(logFileName(), epochSeconds))
+    if (held && setFallbackFile(logFileName(), epochMicro))
     {
         gLogFile = openExclusively(gFallbackFile, held, false);
         if (gLogFile != nullptr)
@@ -437,11 +454,14 @@ static void openLogFile(double epochSeconds)
     if (gLogFile == nullptr)
         reportLogFileFailure("cannot open");
     else
-        writeRunStart(epochSeconds);
+    {
+        makeRunStart(epochMicro);
+        if (!ahead)
+            writeRunStart(epochMicro);
+    }
 }
 
-void writeLogLine(char* line, size_t size, double epochSeconds, uint32_t threadId, std::string_view threadName,
-                  bool flush)
+void writeLogLine(char* line, size_t size, long long epochMicro, const LogThreadText& thread, bool flush)
 {
     if (AsyncLogSilent || !lockLog())
         return;
@@ -452,11 +472,11 @@ void writeLogLine(char* line, size_t size, double epochSeconds, uint32_t threadI
     }
     if (const LogLineHook hook = gLogLineHook.load(std::memory_order_acquire))
     {
-        hook(threadId, threadName, std::string_view(line, size).substr(kLogPrefixSize, size - kLogPrefixSize - 1));
+        hook(thread.id, thread.name(), std::string_view(line, size).substr(kLogPrefixSize, size - kLogPrefixSize - 1));
         unlockLog();
         return;
     }
-    const size_t start = printLogPrefix(line, epochSeconds, threadId, threadName);
+    const size_t start = printLogPrefix(line, epochMicro, thread);
     const std::string_view text = std::string_view(line, size).substr(start);
     if constexpr ((kLogMode & (LogFileTruncate | LogFileAppend)) != 0)
     {
@@ -464,10 +484,12 @@ void writeLogLine(char* line, size_t size, double epochSeconds, uint32_t threadI
         if (gLogFile == nullptr && !gLogFileFailed && !tCrashFlushing)
         {
             logTransition(LogTransition::SyncLogOpen);
-            openLogFile(epochSeconds);
+            openLogFile(epochMicro, false);
         }
         if (gLogFile != nullptr)
         {
+            if (gRunStart.size != 0)
+                writeRunStart(epochMicro);
             if (fwrite(text.data(), 1, text.size(), gLogFile) != text.size() || (flush && fflush(gLogFile) != 0))
                 reportLogFileFailure("cannot write");
         }
@@ -494,9 +516,9 @@ void writeLogLine(char* line, size_t size, double epochSeconds, uint32_t threadI
     unlockLog();
 }
 
-void writeLogLine(std::string& line, double epochSeconds, uint32_t threadId, std::string_view threadName, bool flush)
+void writeLogLine(std::string& line, long long epochMicro, const LogThreadText& thread, bool flush)
 {
-    writeLogLine(line.data(), line.size(), epochSeconds, threadId, threadName, flush);
+    writeLogLine(line.data(), line.size(), epochMicro, thread, flush);
 }
 
 void openLogFileAhead()
@@ -509,7 +531,7 @@ void openLogFileAhead()
             && gLogLineHook.load(std::memory_order_acquire) == nullptr)
         {
             logTransition(LogTransition::SyncLogOpen);
-            openLogFile(ticksToTime(timeTicks()));
+            openLogFile(timeMicro(), true);
         }
         unlockLog();
     }
@@ -542,20 +564,9 @@ struct SyncLogCloser
 // Level 1, below the leak finder's 2, so its report can still be logged
 [[maybe_unused]] static const bool gSyncLogCloserRegistered = (DestructionManager::make_shared<SyncLogCloser>(1), true);
 
-void stopSyncLog()
-{
-    gStoppedBy.store(logThreadId(), std::memory_order_release);
-}
-
-bool syncLogStopped()
-{
-    const uint32_t stoppedBy = gStoppedBy.load(std::memory_order_acquire);
-    return stoppedBy != 0 && stoppedBy != logThreadId();
-}
-
 bool logdetail::syncLinesDropped()
 {
-    return syncLogStopped() || processExiting();
+    return gLogClosed.load(std::memory_order_acquire) || processExiting();
 }
 
 void setLogLineHook(LogLineHook hook)
@@ -595,10 +606,8 @@ void flushSyncLogIfWritten()
         flushSyncLog();
 }
 
-void logSync(long long timeTick, std::string_view msg)
+static void writeSyncLine(long long timeTick, std::string_view msg, std::string_view threadName)
 {
-    if (syncLogStopped())
-        return;
     std::string line;
     line.reserve(kLogPrefixSize + 128);
     line.resize(kLogPrefixSize);
@@ -606,9 +615,14 @@ void logSync(long long timeTick, std::string_view msg)
 
     if (line.back() != '\n')
         line += '\n';
+    writeLogLine(line, ticksToMicro(timeTick), LogThreadText(currentThreadId(), threadName), false);
+}
+
+void logSync(long long timeTick, std::string_view msg)
+{
     char threadName[kThreadNameWidth + 1];
     readThreadName(threadName);
-    writeLogLine(line, ticksToTime(timeTick), logThreadId(), threadName, false);
+    writeSyncLine(timeTick, msg, threadName);
 }
 
 void writeFormatException(std::string_view format, const char* what)
@@ -625,15 +639,8 @@ void writeFormatException(std::string_view format, const char* what)
     line += '\n';
     char name[kThreadNameWidth + 1];
     readThreadName(name);
-    writeLogLine(line, ticksToTime(timeTicks()), logThreadId(), name, false);
+    writeLogLine(line, timeMicro(), LogThreadText(currentThreadId(), name), false);
     flushSyncLog();
-}
-
-// Here, not in AsyncLog.cpp: LLOG reads it too, and a program logging only with LLOG links no async logger
-uint64_t logdetail::quillCounter()
-{
-    countLogCppCall();
-    return quill::detail::rdtsc();
 }
 
 static constinit std::atomic<LlogRecordSink> gLlogSink {nullptr};
@@ -677,6 +684,8 @@ struct SyncRepeats
     size_t size = 0; // 0: none kept, as for a record too big for last
     uint64_t count = 0;
     long long firstRepeatAt = 0;
+    long long lastRepeatAt = 0;
+    char threadName[kThreadNameWidth + 1] {}; // the thread's name when the kept line was written
 
     FIRST_LOG_CODE void writeCount();
 };
@@ -693,7 +702,7 @@ FIRST_LOG_CODE void SyncRepeats::writeCount()
     // One repeat is the line itself again
     if (repeats > 1)
         text.insert(0, "repeated " + std::to_string(repeats) + " times: ");
-    logSync(timeTicks(), text);
+    writeSyncLine(lastRepeatAt, text, threadName);
 }
 
 // No destructor: LLOGs in the thread's own thread_local destructors and in static destruction still find it
@@ -745,9 +754,8 @@ void writeSyncRepeatsForCrash()
     const size_t size = kLogPrefixSize + text.size;
     line[size] = '\n';
     line[size + 1] = '\0';
-    char name[kThreadNameWidth + 1];
-    readThreadName(name);
-    writeLogLine(line, size + 1, ticksToTime(timeTicks()), logThreadId(), name, false);
+    const LogThreadText thread(currentThreadId(), repeats.threadName);
+    writeLogLine(line, size + 1, ticksToMicro(repeats.lastRepeatAt), thread, false);
 }
 
 // With no async logger, LLOG counts its thread's repeats as LOG does; only their thread writes the count
@@ -758,14 +766,18 @@ static void writeLlogRecord(const unsigned char* record, size_t size)
     {
         thread_local SyncRepeatsAtExit atExit;
         static_cast<void>(atExit);
-        // The timestamp aside, an equal record repeats the last one
-        const size_t tagged = size - sizeof(uint64_t);
-        if (repeats.size == size && memcmp(repeats.last + sizeof(uint64_t), record + sizeof(uint64_t), tagged) == 0)
+        // The tag and the arguments equal, a record repeats the last one; a rename between the two ends the run
+        constexpr size_t kTag = sizeof(uint64_t);
+        constexpr size_t kArgs = logdetail::kRecordHeader;
+        if (repeats.size == size && memcmp(repeats.last + kTag, record + kTag, sizeof(uint64_t)) == 0 &&
+            memcmp(repeats.last + kArgs, record + kArgs, size - kArgs) == 0 &&
+            strncmp(repeats.threadName, givenThreadName(), kThreadNameWidth) == 0)
         {
             const long long now = timeTicks();
             if (repeats.count == 0)
                 repeats.firstRepeatAt = now;
             ++repeats.count;
+            repeats.lastRepeatAt = now;
             if (ticksToMs(now - repeats.firstRepeatAt) >= repeatCountMaxMs())
                 repeats.writeCount();
             return;
@@ -781,13 +793,14 @@ static void writeLlogRecord(const unsigned char* record, size_t size)
     {
         memcpy(repeats.last, record, size);
         repeats.size = size;
+        readThreadName(repeats.threadName);
     }
 }
 
 void logdetail::submitLlog(const unsigned char* record, size_t size)
 {
     countLogCppCall();
-    if (syncLogStopped())
+    if (syncLinesDropped())
         return;
     alignas(uint64_t) unsigned char copy[kStackRecordMax];
     if (record == tSlowRecord)

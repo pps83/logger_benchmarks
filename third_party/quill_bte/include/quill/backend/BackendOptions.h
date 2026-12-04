@@ -347,7 +347,8 @@ struct BackendOptions
    *
    * When enabled, pattern formatters, filters and sinks receive the frontend's raw rdtsc value as
    * the timestamp instead of nanoseconds since epoch, for an application that converts it with its
-   * own clock. The backend still converts the value for `log_timestamp_ordering_grace_period`.
+   * own clock. The backend converts nothing, so it makes no TSC clock, and
+   * `log_timestamp_ordering_grace_period`, which compares wall times, must be zero.
    *
    * Events are ordered by the raw value, so all Loggers should then use ClockSourceType::Tsc.
    */

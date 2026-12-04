@@ -260,6 +260,23 @@ TEST_CASE("bounded_queue_keeps_the_last_record_read")
   REQUIRE_EQ(buffer.prepare_write(1024u), nullptr);
 }
 
+TEST_CASE("bounded_queue_keeps_no_record_read_before_keep_last_record")
+{
+  BoundedSPSCQueue buffer{1024u};
+
+  std::byte* first = buffer.prepare_write(512u);
+  REQUIRE_NE(first, nullptr);
+  buffer.finish_write(512u);
+  buffer.commit_write();
+  REQUIRE_EQ(buffer.prepare_read(), first);
+  buffer.finish_read(512u);
+  buffer.commit_read();
+
+  // The record's room was given back to the producer, which may write over it
+  buffer.keep_last_record();
+  REQUIRE_EQ(buffer.last_record(), nullptr);
+}
+
 TEST_CASE("bounded_queue_records_start_on_8_byte_boundaries")
 {
   BoundedSPSCQueue buffer{1024u};

@@ -29,7 +29,9 @@ QUILL_BEGIN_EXPORT
  * thread, ensuring synchronization with log statement timestamps.
  *
  * now() falls back to the system clock until the backend TSC clock is initialized by a log
- * using ClockSource::tsc() or a user clock that returns TimestampType::TscTicks.
+ * using ClockSource::tsc() or a user clock that returns TimestampType::TscTicks. With
+ * BackendOptions::raw_rdtsc_timestamps the backend never makes that clock: now() always falls
+ * back and to_time_point() returns zero.
  *
  * @note For more accurate timestamps, consider reducing `rdtsc_resync_interval` in `BackendOptions`.
  * @note All methods of the class are thread-safe.
@@ -91,7 +93,9 @@ public:
    * @warning This function will return `0` if no Logger with a TSC clock source has been used.
    * The TSC clock is initialized by the backend thread when the first log statement is processed,
    * provided that a TSC-based logger is used. If the backend thread has not processed any log
-   * statements, the function may return zero.
+   * statements, the function may return zero. With BackendOptions::raw_rdtsc_timestamps the
+   * backend never makes the clock, and it always returns zero: the application converts the raw
+   * values with its own clock.
    *
    * @return The time since the Unix epoch, in nanoseconds, corresponding to the given TSC counter value.
    * @throws QuillError if the backend TSC configuration is invalid.

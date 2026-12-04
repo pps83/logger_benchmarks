@@ -13,6 +13,9 @@
 #endif
 #include <sys/types.h>
 #endif
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 #if defined(_WIN32) || defined(__CYGWIN__)
 #include <windows.h>
 #endif
@@ -27,28 +30,27 @@ unsigned currentProcessId()
 #endif
 }
 
-#if defined(_WIN32) || defined(__CYGWIN__)
-unsigned currentThreadId()
+FIRST_LOG_CODE unsigned currentThreadId()
 {
+#if defined(_WIN32) || defined(__CYGWIN__)
     return GetCurrentThreadId();
+#elif defined(__linux__)
+    return static_cast<unsigned>(syscall(SYS_gettid));
+#elif defined(__APPLE__)
+    uint64_t id = 0;
+    pthread_threadid_np(nullptr, &id);
+    return static_cast<unsigned>(id);
+#else
+    return 0;
+#endif
 }
 
+#if defined(_WIN32) || defined(__CYGWIN__)
 bool debuggerPresent()
 {
     return 0 != IsDebuggerPresent();
 }
 #else
-unsigned currentThreadId()
-{
-#ifdef __APPLE__
-    uint64_t id = 0;
-    pthread_threadid_np(nullptr, &id);
-    return static_cast<unsigned>(id);
-#else
-    return static_cast<unsigned>(pthread_self());
-#endif
-}
-
 bool debuggerPresent()
 {
 #ifdef __APPLE__

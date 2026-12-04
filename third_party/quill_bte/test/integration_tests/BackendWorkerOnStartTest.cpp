@@ -44,11 +44,16 @@ static void decode_compact(std::byte*& data, DynamicFormatArgStore& args_store, 
 static void end_compact_queue(detail::ThreadContext&) {}
 
 static std::atomic<uint32_t> start_thread_id{0};
+static std::atomic<bool> start_on_backend_thread{false};
+static std::atomic<uint64_t> start_flush_request{1};
 
 // Runs on the backend thread before it reads the options, and gives it the logger for compact records
 static void create_compact_logger(BackendOptions& options)
 {
   start_thread_id.store(detail::get_thread_id());
+  // A flush asked for here would wait for this thread, so it is refused, as on the backend thread later
+  start_on_backend_thread.store(detail::LoggerBase::is_current_thread_backend_thread());
+  start_flush_request.store(Backend::request_flush_all());
   auto sink = Frontend::create_or_get_sink<MessageSink>("message_sink");
   options.compact_logger = Frontend::create_or_get_logger("logger", sink, PatternFormatterOptions{"%(message)"});
 }
@@ -83,6 +88,8 @@ TEST_CASE("backend_worker_on_start")
 
   // The hook ran on the backend thread, and the record was written with the logger it created
   REQUIRE_EQ(start_thread_id.load(), Backend::get_thread_id());
+  REQUIRE(start_on_backend_thread.load());
+  REQUIRE_EQ(start_flush_request.load(), 0u);
   auto const* message_sink = static_cast<MessageSink*>(Frontend::get_sink("message_sink").get());
   REQUIRE_EQ(message_sink->messages, std::vector<std::string>{"7"});
 

@@ -296,12 +296,16 @@ public:
   }
 
   /**
-   * Only meant to be called by the reader, before it reads: from then on the last record read
-   * stays in the queue, where the producer does not overwrite it, until the next one is read.
-   * The producer has that record's room less, so a record must be at most half the capacity to
-   * be sure to fit.
+   * Only meant to be called by the reader: from then on the last record read stays in the queue,
+   * where the producer does not overwrite it, until the next one is read. A record read before
+   * the call was not kept, so it is no last record. The producer has that record's room less,
+   * so a record must be at most half the capacity to be sure to fit.
    */
-  void keep_last_record() noexcept { _keep_last_record = true; }
+  void keep_last_record() noexcept
+  {
+    _keep_last_record = true;
+    _last_record_pos = _reader_pos;
+  }
 
   /**
    * Only meant to be called by the reader

@@ -231,6 +231,13 @@ public:
                    "in nanoseconds"});
     }
 
+    // The grace period and its cutoffs are wall times, which raw timestamps are not
+    if (options.raw_rdtsc_timestamps && (options.log_timestamp_ordering_grace_period.count() != 0))
+    {
+      QUILL_THROW(QuillError{"BackendOptions::raw_rdtsc_timestamps requires a zero "
+                             "log_timestamp_ordering_grace_period"});
+    }
+
     if (options.rdtsc_resync_interval.count() < 0)
     {
       QUILL_THROW(QuillError{"BackendOptions::rdtsc_resync_interval must not be negative"});
@@ -320,6 +327,10 @@ public:
       {
         QUILL_TRY
         {
+          // Before the hook: a flush it asks for would otherwise wait for this very thread
+          _worker_thread_id.store(get_thread_id());
+          LoggerBase::set_current_thread_is_backend_thread(true);
+
           if (options.backend_worker_on_start)
           {
             options.backend_worker_on_start(options);
@@ -412,12 +423,16 @@ public:
       return;
     }
 
+    // start() returns before the thread runs, and a flush_log() right after it must wait for the thread
+    LoggerBase::set_backend_running(true);
+
     std::thread worker;
     QUILL_TRY { worker = std::thread{std::move(worker_main)}; }
 #if !defined(QUILL_NO_EXCEPTIONS)
     QUILL_CATCH_ALL()
     {
       _is_worker_running.store(false);
+      LoggerBase::set_backend_running(false);
       throw;
     }
 #endif
@@ -1437,9 +1452,8 @@ private:
                    timestamp_type == TimestampType::WallClockNanoseconds,
                  "Clock returned an invalid TimestampType");
 
-    uint64_t const rdtsc_value = transit_event->timestamp;
-
-    if (timestamp_type == TimestampType::TscTicks)
+    // A raw timestamp is kept as it is, so no clock is made for it, whose calibration sleeps 10 ms
+    if ((timestamp_type == TimestampType::TscTicks) && !_options.raw_rdtsc_timestamps)
     {
       // If using the rdtsc clock, convert the value to nanoseconds since epoch.
       // This conversion ensures that every transit inserted in the buffer below has a timestamp in
@@ -1499,12 +1513,6 @@ private:
         head_deferred = true;
         return false;
       }
-    }
-
-    if (_options.raw_rdtsc_timestamps && (timestamp_type == TimestampType::TscTicks))
-    {
-      // The converted value only served the ordering check above
-      transit_event->timestamp = rdtsc_value;
     }
 
     if (transit_event->macro_metadata->event() == MacroMetadata::Event::DynamicMetric)
@@ -2771,8 +2779,12 @@ private:
             {
               thread_context->get_spsc_queue_union().bounded_spsc_queue.prefault_with(fault_pages_in);
             }
+          }
 
-            // A batch in progress has not seen this thread yet
+          // A batch in progress has not seen this thread yet; a recycled context keeps its transit buffer
+          if (!thread_context->_seen_by_backend)
+          {
+            thread_context->_seen_by_backend = true;
             _new_thread_contexts.push_back(thread_context);
           }
         }

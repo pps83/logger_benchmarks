@@ -42,6 +42,9 @@ static void flushForCrash()
     return FALSE; // error is unhandled. Continue with other handlers
 }
 #endif
+#if defined(_DEBUG) && defined(_MSC_VER)
+static bool crtHookInstalled = false;
+#endif
 
 static std::terminate_handler oldTerminate = nullptr;
 
@@ -135,7 +138,8 @@ FIRST_LOG_CODE void setCrashHooks()
     oldSeh = SetUnhandledExceptionFilter(WindowsSehHandler); // Windows SEH (Access Violations, Stack Overflow)
     oldAbort = signal(SIGABRT, SignalWrapper); // Windows Signal (abort() calls)
 #if defined(_DEBUG) && defined(_MSC_VER)
-    _CrtSetReportHook2(_CRT_RPTHOOK_INSTALL, crtDbgHook); // Debug-only CRT Reporting Hook
+    // Its install allocates, which can fail, and removing a hook not installed asserts
+    crtHookInstalled = _CrtSetReportHook2(_CRT_RPTHOOK_INSTALL, crtDbgHook) != -1;
 #endif
 #else
     // POSIX sigaction
@@ -155,21 +159,32 @@ void setLoggerThreadCrashHooks()
 #endif
 }
 
+// Each handler is restored only while it is still ours: one the program set after the logger's start stays
 void unsetCrashHooks()
 {
-    std::set_terminate(oldTerminate); // Restore C++ Terminate
+    if (std::get_terminate() == TerminateHandler)
+        std::set_terminate(oldTerminate);
     oldTerminate = nullptr;
 #ifdef _WIN32
-    SetUnhandledExceptionFilter(oldSeh); // Restore SEH
+    if (const LPTOP_LEVEL_EXCEPTION_FILTER current = SetUnhandledExceptionFilter(oldSeh); current != WindowsSehHandler)
+        SetUnhandledExceptionFilter(current);
     oldSeh = nullptr;
-    signal(SIGABRT, oldAbort); // Restore Abort Signal
+    if (void (*const current)(int) = signal(SIGABRT, oldAbort); current != SignalWrapper)
+        signal(SIGABRT, current);
     oldAbort = nullptr;
 #if defined(_DEBUG) && defined(_MSC_VER)
-    _CrtSetReportHook2(_CRT_RPTHOOK_REMOVE, crtDbgHook); // Remove Debug Hook
+    if (crtHookInstalled)
+        _CrtSetReportHook2(_CRT_RPTHOOK_REMOVE, crtDbgHook); // Remove Debug Hook
+    crtHookInstalled = false;
 #endif
 #else
     for (int i = 0; i < std::ssize(kCrashSignals); ++i)
-        sigaction(kCrashSignals[i], &oldActions[i], nullptr); // Restore POSIX Signals
+    {
+        struct sigaction current = {};
+        sigaction(kCrashSignals[i], nullptr, &current);
+        if (current.sa_sigaction == PosixSignalHandler)
+            sigaction(kCrashSignals[i], &oldActions[i], nullptr);
+    }
 #endif
 }
 

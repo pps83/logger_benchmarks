@@ -9,6 +9,7 @@ set(THIRD_PARTY ${CMAKE_CURRENT_SOURCE_DIR}/../third_party)
 
 add_library(btelog STATIC
     src/AsyncLog.cpp
+    src/date.cpp
     src/DestructionManager.cpp
     src/SyncLog.cpp
     src/format.cpp

@@ -395,7 +395,15 @@ consteval bool integerMatches(std::string_view modifier, IntType type)
     return false;
 }
 
-enum class PrintfCheck { Ok, MoreConversionsThanArguments, MoreArgumentsThanConversions, PercentN, Mismatch };
+enum class PrintfCheck
+{
+    Ok,
+    MoreConversionsThanArguments,
+    MoreArgumentsThanConversions,
+    PercentN,
+    Mismatch,
+    LonePercent
+};
 
 consteval bool matches(const PrintfSpec& spec, const ArgInfo& arg)
 {
@@ -430,8 +438,9 @@ consteval PrintfCheck checkPrintf(std::string_view text)
             continue;
         }
         const PrintfSpec spec = parsePrintf(text, i);
+        // glibc's vsnprintf fails on it, and the line is written empty
         if (spec.length == 0)
-            continue;
+            return PrintfCheck::LonePercent;
         i += spec.length - 1;
         for (int star = 0; star < spec.starArguments; ++star)
         {
@@ -459,7 +468,7 @@ struct ArgUse
 };
 
 template <size_t N>
-consteval std::array<ArgUse, N> printfArgUses(std::string_view text)
+constexpr std::array<ArgUse, N> printfArgUses(std::string_view text)
 {
     std::array<ArgUse, N> uses {};
     size_t next = 0;
@@ -511,6 +520,8 @@ consteval Kind checkedKind()
         static_assert(check != PrintfCheck::MoreArgumentsThanConversions, "printf: more arguments than conversions");
         static_assert(check != PrintfCheck::PercentN, "printf: %n is not allowed");
         static_assert(check != PrintfCheck::Mismatch, "printf: an argument does not match its conversion");
+        static_assert(check != PrintfCheck::LonePercent,
+                      "printf: a % starts no conversion; write %% for a percent sign");
     }
     return kind;
 }
@@ -629,7 +640,8 @@ FORCEINLINE long long previousInteger(const Args&... args)
 {
     if constexpr (I == 0)
         return -1;
-    else if constexpr (std::is_integral_v<Bare<std::tuple_element_t<I - 1, std::tuple<Args...>>>>)
+    else if constexpr (std::is_integral_v<Bare<std::tuple_element_t<I - 1, std::tuple<Args...>>>> ||
+                       std::is_enum_v<Bare<std::tuple_element_t<I - 1, std::tuple<Args...>>>>)
         return static_cast<long long>(std::get<I - 1>(std::tie(args...)));
     else
         return -1;
@@ -726,8 +738,8 @@ const unsigned char* replayPrintf(const unsigned char* bytes, std::string& out)
     return reader.position();
 }
 
-// A record: the timestamp, the Site's address with its low bit set, the count of its repeats, then the arguments
-constexpr size_t kRecordHeader = 3 * sizeof(uint64_t);
+// A record: the timestamp, its Site's address with low bit set, if counted its repeats and the last one's time, args
+constexpr size_t kRecordHeader = (kLogRepeatCheck ? 4 : 2) * sizeof(uint64_t);
 
 // The last record of a thread that has none, or whose queue the logger's end closed: its tag 0 is no record's tag
 alignas(uint64_t) inline constinit unsigned char kNoRecord[kRecordHeader] {};
@@ -735,6 +747,10 @@ alignas(uint64_t) inline constinit unsigned char kNoRecord[kRecordHeader] {};
 // The calling thread's queue as LOG writes it; AsyncLog.cpp keeps Quill's view of the queue in step with it
 struct Writer
 {
+    // Where the next record goes, with room after it for the largest record of numbers; null: no such room
+    unsigned char* next {nullptr};
+    // A record of numbers ending past it calls into AsyncLog.cpp; null with next null, and set from the logger's end
+    std::atomic<unsigned char*> safeEnd {nullptr};
     unsigned char* storage;
     size_t mask;
     size_t position;
@@ -755,33 +771,55 @@ FORCEINLINE uint64_t* repeatCountOf(const unsigned char* record)
     return reinterpret_cast<uint64_t*>(const_cast<unsigned char*>(record) + 2 * sizeof(uint64_t));
 }
 
+// Written by a repeat only: read it only after a count other than 0
+FORCEINLINE uint64_t* repeatTimeOf(const unsigned char* record)
+{
+    return reinterpret_cast<uint64_t*>(const_cast<unsigned char*>(record) + 3 * sizeof(uint64_t));
+}
+
+// Acquired: a count read covers the time its last repeat stored
 FORCEINLINE uint64_t repeatCount(const unsigned char* record)
 {
     // Without the repeat check nothing writes the count
     if constexpr (!kLogRepeatCheck)
         return 0;
 #ifdef __cpp_lib_atomic_ref
-    return std::atomic_ref<uint64_t>(*repeatCountOf(record)).load(std::memory_order_relaxed);
+    return std::atomic_ref<uint64_t>(*repeatCountOf(record)).load(std::memory_order_acquire);
 #else
-    return __atomic_load_n(repeatCountOf(record), __ATOMIC_RELAXED);
+    return __atomic_load_n(repeatCountOf(record), __ATOMIC_ACQUIRE);
 #endif
 }
 
-FORCEINLINE void addRepeat(unsigned char* record)
+// The counter's value at the last repeat counted when repeatCount read the count, or at a later one
+FORCEINLINE uint64_t repeatTime(const unsigned char* record)
 {
-#if defined(_MSC_VER) && !defined(__clang__)
-    // MSVC makes atomic_ref's load and store three instructions; this is one inc of the aligned word, as clang's is
+#ifdef __cpp_lib_atomic_ref
+    return std::atomic_ref<uint64_t>(*repeatTimeOf(record)).load(std::memory_order_relaxed);
+#else
+    return __atomic_load_n(repeatTimeOf(record), __ATOMIC_RELAXED);
+#endif
+}
+
+// The time first, then the count with a release store, so that a reader of the count finds the time of its repeat
+FORCEINLINE void addRepeat(unsigned char* record, uint64_t time)
+{
+#if defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64)
+    // MSVC makes atomic_ref's load and store three instructions; x64 writes the aligned words whole and in order
+    *repeatTimeOf(record) = time;
+    std::atomic_signal_fence(std::memory_order_release);
     ++*repeatCountOf(record);
 #elif defined(__cpp_lib_atomic_ref)
+    std::atomic_ref<uint64_t>(*repeatTimeOf(record)).store(time, std::memory_order_relaxed);
     std::atomic_ref<uint64_t> count(*repeatCountOf(record));
-    count.store(count.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    count.store(count.load(std::memory_order_relaxed) + 1, std::memory_order_release);
 #else
+    __atomic_store_n(repeatTimeOf(record), time, __ATOMIC_RELAXED);
     __atomic_store_n(repeatCountOf(record), __atomic_load_n(repeatCountOf(record), __ATOMIC_RELAXED) + 1,
-                     __ATOMIC_RELAXED);
+                     __ATOMIC_RELEASE);
 #endif
 }
 
-// Quill rounds each record's room in its ring up to a multiple of this; AsyncLog.cpp fails the build if it no longer does
+// Quill rounds each record's room in its ring up to a multiple of this; AsyncLog.cpp fails the build if it does not
 constexpr size_t kRecordAlign = 8;
 
 // The room a record takes in Quill's ring; a constant for a record without text
@@ -801,9 +839,7 @@ FORCEINLINE const Site& siteOf(uint64_t tag)
     return *reinterpret_cast<const Site*>(static_cast<uintptr_t>(tag - 1));
 }
 
-uint64_t quillCounter();
-
-// The counter Quill converts a Tsc logger's timestamps from
+// The CPU's counter, which the tsc clock of time_tsc.cpp reads too and converts to a time
 FORCEINLINE uint64_t timestamp()
 {
 #if defined(_MSC_VER) && !defined(__clang__) && (defined(_M_X64) || defined(_M_IX86))
@@ -818,8 +854,7 @@ FORCEINLINE uint64_t timestamp()
     // CNTVCT_EL0, as above: MSVC has no GCC-style asm
     return static_cast<uint64_t>(_ReadStatusReg(ARM64_SYSREG(3, 3, 14, 0, 2)));
 #else
-    // Quill's own clock: a steady one on 32-bit ARM, which LOG would otherwise have to copy exactly
-    return quillCounter();
+#error LOG needs the CPU counter that the tsc clock reads: time_tsc.cpp reads one on x86 and ARM64 only
 #endif
 }
 
@@ -948,7 +983,7 @@ FIRST_LOG_CODE void submitRecord(const unsigned char* record, size_t size);
 void submitLlog(const unsigned char* record, size_t size);
 void llogText(std::string_view text);
 void llogFlush();
-bool syncLinesDropped(); // another thread ended the logger, or ExitProcess runs
+bool syncLinesDropped(); // the log file closed, or ExitProcess runs
 
 template <bool Llog>
 FORCEINLINE void submitBuilt(const unsigned char* record, size_t size)
@@ -962,11 +997,22 @@ FORCEINLINE void submitBuilt(const unsigned char* record, size_t size)
 // A text record built outside the ring is at most this long
 constexpr size_t kStackRecordMax = 512;
 
-// A record that missed the ring, per thread so a LOG needs no stack frame; its readers copy it, as a nested LOG reuses it
+// A record that missed the ring, per thread so a LOG needs no stack frame; its readers copy it: a nested LOG reuses it
 alignas(uint64_t) inline constinit thread_local unsigned char tSlowRecord[kStackRecordMax] {};
 
 template <typename... F>
 constexpr bool hasText = (std::is_same_v<F, std::string_view> || ...);
+
+// The room a writer keeps at next: a record of numbers up to this size is written there first and checked after
+constexpr size_t kFastRecordMax = kStackRecordMax;
+
+template <typename... F>
+constexpr bool fastRecord = !hasText<F...> && (kRecordHeader + ... + sizeof(F)) <= kFastRecordMax;
+
+// A record of numbers written at next or, with next null, in tSlowRecord, that ended past safeEnd
+FIRST_LOG_CODE void afterFastWrite(unsigned char* at, size_t size);
+// After a record that ended past safeEnd went into the ring: next and safeEnd again, or null
+void refreshFastRoom();
 
 // A longer text record that found no room in the ring
 template <bool Llog, typename... F>
@@ -989,58 +1035,89 @@ FORCEINLINE void recordFields(const Site& site, F... fields)
     Writer& writer = *tWriter;
     if constexpr (!Llog && kLogRepeatCheck)
     {
-        // Compared first, while the values are still in registers: a repeat costs no timestamp, no room check, no write
+        // Compared first, while the values are still in registers: a repeat costs no room check and writes only a time
         unsigned char* last = lastRecord(writer);
         if (sameRecord(last, tag, fields...))
         {
-            // No timestamp for a repeat: the logger thread times pending counts itself (AsyncLog.cpp, writeIdleRepeats)
-            addRepeat(last);
+            addRepeat(last, timestamp());
             return;
         }
     }
-    const size_t size = (kRecordHeader + ... + fieldSize(fields));
-    // All ones when the record does not go into the ring; LLOG's never does, and reads nothing of the writer
-    uintptr_t missed = ~uintptr_t {0};
-    size_t position = 0;
-    if constexpr (!Llog)
+    if constexpr (!Llog && fastRecord<F...>)
     {
-        position = writer.position;
-        // From the room's sign: a LOG that raced the logger's end leaves position past limit, and then nothing fits
-        const auto room = static_cast<intptr_t>(writer.limit.load(std::memory_order_relaxed) - position - ringSize(size));
-        missed = static_cast<uintptr_t>(room >> (sizeof(intptr_t) * 8 - 1));
-    }
-    const bool inRing = missed == 0;
-    if constexpr (hasText<F...>)
-    {
-        if (!inRing && size > kStackRecordMax) [[unlikely]]
+        // Written first, checked after: the writer keeps room at next for the largest record of numbers
+        constexpr size_t size = (kRecordHeader + ... + sizeof(F));
+        const auto next = reinterpret_cast<uintptr_t>(writer.next);
+        // tSlowRecord where next is null, picked by arithmetic: MSVC would otherwise branch
+        const uintptr_t none = uintptr_t {0} - static_cast<uintptr_t>(next == 0);
+        auto* at = reinterpret_cast<unsigned char*>(next | (reinterpret_cast<uintptr_t>(tSlowRecord) & none));
+        // Taken last, with the fewest values held in registers, so that the compilers save none of their own around it
+        const uint64_t time = timestamp();
+        writeRecord(at, time, tag, fields...);
+        unsigned char* const end = at + ringSize(size);
+        if (end > writer.safeEnd.load(std::memory_order_relaxed)) [[unlikely]]
         {
-            submitHeapRecord<Llog>(tag, size, fields...);
+            afterFastWrite(at, size);
             return;
         }
+        writer.next = end;
+        if constexpr (kLogRepeatCheck)
+            writer.last.store(at, std::memory_order_relaxed);
+        const size_t position = writer.position + ringSize(size);
+        writer.position = position;
+        writer.published->store(position, std::memory_order_release);
+        // Prefetched for writing a page ahead, so the LOGs after a pause do not stall on their cache lines
+        prefetchForWrite(end + 4096);
     }
-    unsigned char* at = tSlowRecord;
-    if constexpr (!Llog)
+    else
     {
+        const size_t size = (kRecordHeader + ... + fieldSize(fields));
+        // All ones when the record does not go into the ring; LLOG's never does, and reads nothing of the writer
+        uintptr_t missed = ~uintptr_t {0};
+        unsigned char* next = nullptr;
+        uintptr_t safeEnd = 0;
+        if constexpr (!Llog)
+        {
+            // In the ring when it ends within the room at next: up to safeEnd and the room kept after it
+            next = writer.next;
+            safeEnd = reinterpret_cast<uintptr_t>(writer.safeEnd.load(std::memory_order_relaxed));
+            const auto end = reinterpret_cast<uintptr_t>(next) + ringSize(size);
+            missed = uintptr_t {0} - static_cast<uintptr_t>(next == nullptr || end > safeEnd + kFastRecordMax);
+        }
+        const bool inRing = missed == 0;
+        // A record of numbers only has its size known here, and FmtArgs can pass on more numbers than tSlowRecord holds
+        if constexpr (hasText<F...> || (kRecordHeader + ... + sizeof(F)) > kStackRecordMax)
+        {
+            if (!inRing && size > kStackRecordMax) [[unlikely]]
+            {
+                submitHeapRecord<Llog>(tag, size, fields...);
+                return;
+            }
+        }
         // Picked by arithmetic, not a branch: the compilers would otherwise write the record with a copy per place
-        const auto ring = reinterpret_cast<uintptr_t>(writer.storage + (position & writer.mask));
+        const auto ring = reinterpret_cast<uintptr_t>(next);
         const auto slow = reinterpret_cast<uintptr_t>(tSlowRecord);
-        at = reinterpret_cast<unsigned char*>(ring ^ ((ring ^ slow) & missed));
+        auto* at = reinterpret_cast<unsigned char*>(ring ^ ((ring ^ slow) & missed));
+        const uint64_t time = timestamp();
+        writeRecord(at, time, tag, fields...);
+        if (!inRing) [[unlikely]]
+        {
+            submitBuilt<Llog>(at, size);
+            return;
+        }
+        if constexpr (kLogRepeatCheck)
+            writer.last.store(at, std::memory_order_relaxed);
+        unsigned char* const end = at + ringSize(size);
+        const size_t position = writer.position + ringSize(size);
+        writer.position = position;
+        writer.published->store(position, std::memory_order_release);
+        prefetchForWrite(end + 4096);
+        // Past safeEnd the room kept for a record of numbers is short, or the ring wraps
+        if (reinterpret_cast<uintptr_t>(end) <= safeEnd)
+            writer.next = end;
+        else
+            refreshFastRoom();
     }
-    // Taken last, with the fewest values held in registers, so that the compilers save none of their own around it
-    const uint64_t time = timestamp();
-    writeRecord(at, time, tag, fields...);
-    if (!inRing) [[unlikely]]
-    {
-        submitBuilt<Llog>(at, size);
-        return;
-    }
-    writer.last.store(at, std::memory_order_relaxed);
-    // Read again, not kept from before: one more value kept over the timestamp makes MSVC save a register at every LOG
-    const size_t end = writer.position + ringSize(size);
-    writer.position = end;
-    writer.published->store(end, std::memory_order_release);
-    // Prefetches for writing the cache line a page ahead, so the LOGs after a pause do not stall on their cache lines
-    prefetchForWrite(writer.storage + ((end + 4096) & writer.mask));
 }
 
 // The one call a record with text costs its call site: the lengths, the repeat check and the copies happen in here

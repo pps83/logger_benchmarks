@@ -62,7 +62,10 @@ static_assert(quotedArgs<literalArgs("\"a\", u8R\"x(b)x\""), 2>() == std::array<
 // Lists without a literal are one template argument, so LOGs that differ only in their arguments' text share their code
 static_assert(literalArgs("a, b") == literalArgs("first(), second<int, int>()"));
 
-// The count of a line "repeated N times: <line>", which the logger thread may end in " (the last X s earlier)"
+static_assert(logdetail::checkPrintf<int>("cpu %d%") == logdetail::PrintfCheck::LonePercent);
+static_assert(logdetail::checkPrintf<int>("cpu %d%%") == logdetail::PrintfCheck::Ok);
+
+// The count of a line "repeated N times: <line>"
 static size_t repeatsIn(std::string_view message, std::string_view line)
 {
     const std::string_view label = "repeated ";
@@ -72,16 +75,22 @@ static size_t repeatsIn(std::string_view message, std::string_view line)
     const char* end = std::from_chars(message.data() + label.size(), message.data() + message.size(), repeats).ptr;
     std::string_view rest = message.substr(static_cast<size_t>(end - message.data()));
     const std::string_view unit = " times: ";
-    if (!rest.starts_with(unit) || !rest.substr(unit.size()).starts_with(line))
-        return 0;
-    rest = rest.substr(unit.size() + line.size());
-    return rest.empty() || rest.starts_with(" (the last ") ? repeats : 0;
+    return rest.starts_with(unit) && rest.substr(unit.size()) == line ? repeats : 0;
 }
 
 // Each test logs in a child process with its own log file (LOG_FILE) and reads the file after the child exits
 class LogTest : public testing::Test
 {
 protected:
+    // The logger thread reads LOG_FILE when it opens its file: opened here, before a test changes the variable
+    static void SetUpTestSuite()
+    {
+        if (!GTEST_FLAG_GET(internal_run_death_test).empty())
+            return; // the child
+        LOG("LogTest suite starting");
+        LOG();
+    }
+
     void SetUp() override
     {
         if (!GTEST_FLAG_GET(internal_run_death_test).empty())
@@ -132,6 +141,25 @@ protected:
     static size_t occurrencesOf(std::string_view text, const std::string& line)
     {
         return count(text, line + "\n") - count(text, ": " + line + "\n") + repeatsOf(text, line);
+    }
+
+    // The time of day in ms of the first line holding `part`; a failure if none does
+    static long long msOfLine(std::string_view text, std::string_view part)
+    {
+        const size_t at = text.find(part);
+        if (at != std::string_view::npos)
+        {
+            const size_t newline = text.rfind('\n', at);
+            const std::string time(text.substr(newline == std::string_view::npos ? 11 : newline + 12, 12));
+            int hours = 0;
+            int minutes = 0;
+            int seconds = 0;
+            int ms = 0;
+            if (sscanf(time.c_str(), "%d:%d:%d.%d", &hours, &minutes, &seconds, &ms) == 4)
+                return ((hours * 60 + minutes) * 60 + seconds) * 1000LL + ms;
+        }
+        ADD_FAILURE() << "no line with a time holds \"" << part << '"';
+        return 0;
     }
 
     std::string logFile;
@@ -300,10 +328,9 @@ struct HardLoggers
     }
 };
 
-// How many of the thread's numbered lines the file holds, or -1 if one is missing or repeated before the last
-static int hardLinesInOrder(const std::string& text, int thread)
+// How many lines numbered from 0 the file holds after the prefix, or -1 if one is missing or repeated before the last
+static int numberedLinesInOrder(const std::string& text, const std::string& prefix)
 {
-    const std::string prefix = fmtStr("hard thread %d line ", thread);
     int expected = 0;
     for (size_t at = text.find(prefix); at != std::string::npos; at = text.find(prefix, at + prefix.size()))
     {
@@ -312,6 +339,11 @@ static int hardLinesInOrder(const std::string& text, int thread)
         ++expected;
     }
     return expected;
+}
+
+static int hardLinesInOrder(const std::string& text, int thread)
+{
+    return numberedLinesInOrder(text, fmtStr("hard thread %d line ", thread));
 }
 
 struct Counter
@@ -391,6 +423,33 @@ struct LogsFromNewThreadAtExit
     }
 };
 
+static void logLateLines(int thread, int lines)
+{
+    for (int i = 0; i < lines; ++i)
+    {
+        if (i % 2 == 0)
+            LOG("late thread %d line %d", thread, i);
+        else
+            LLOG("late thread %d line %d", thread, i);
+    }
+}
+
+// Starts threads that log at once, once the logger has ended
+struct LogsFromThreadsAtExit
+{
+    static constexpr int kThreads = 6;
+    static constexpr int kLines = 40;
+
+    ~LogsFromThreadsAtExit()
+    {
+        std::vector<std::thread> threads;
+        for (int t = 0; t < kThreads; ++t)
+            threads.emplace_back(logLateLines, t, kLines);
+        for (std::thread& thread : threads)
+            thread.join();
+    }
+};
+
 static std::atomic<bool> gThreadLocalDestroyed {false};
 
 struct MarksDestroyed
@@ -457,6 +516,56 @@ TEST_F(LogTest, RepeatsAreCounted)
     EXPECT_EQ(occurrencesOf(text, "test hello 1"), 1000000u);
     EXPECT_LT(count(text, "test hello 1"), 100u); // counted, not written line by line
     EXPECT_LT(text.rfind("repeated "), text.find("after the repeats"));
+}
+
+// The count written before the thread's next line has the time of the last repeat, not of that line
+TEST_F(LogTest, RepeatCountHasTheLastRepeatsTime)
+{
+    EXPECT_EXIT(
+    {
+        for (int i = 0; i < 3; ++i)
+            LOG("timed repeat");
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        LOG("after the pause");
+        exit(0);
+    },
+    testing::ExitedWithCode(0), "");
+    const std::string text = logged();
+    EXPECT_GE(msOfLine(text, "after the pause") - msOfLine(text, "repeated 2 times: timed repeat"), 200);
+}
+
+// The count the logger thread writes after the quiet delay has the time of the last repeat, not of its writing
+TEST_F(LogTest, IdleRepeatCountHasTheLastRepeatsTime)
+{
+    EXPECT_EXIT(
+    {
+        setRepeatCountDelays(300, kRepeatCountMaxMs);
+        for (int i = 0; i < 3; ++i)
+            LOG("timed repeat");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+        LOG("after the pause");
+        exit(0);
+    },
+    testing::ExitedWithCode(0), "");
+    const std::string text = logged();
+    EXPECT_LT(text.find("repeated 2 times: timed repeat"), text.find("after the pause"));
+    EXPECT_GE(msOfLine(text, "after the pause") - msOfLine(text, "repeated 2 times: timed repeat"), 800);
+}
+
+// A synchronous LLOG's count has the time of its last repeat too
+TEST_F(LogTest, SyncRepeatCountHasTheLastRepeatsTime)
+{
+    EXPECT_EXIT(
+    {
+        for (int i = 0; i < 3; ++i)
+            LLOG("timed repeat");
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        LLOG("after the pause");
+        exit(0);
+    },
+    testing::ExitedWithCode(0), "");
+    const std::string text = logged();
+    EXPECT_GE(msOfLine(text, "after the pause") - msOfLine(text, "repeated 2 times: timed repeat"), 200);
 }
 
 // Only a thread's first LOG may call into the logger's .cpp files: in x, x, x, y neither the repeats nor y do
@@ -607,10 +716,70 @@ TEST_F(LogTest, ALineLoggedLaterIsStillOnTheWallClock)
     expectTimedLineOnTheWallClock(logged());
 }
 
+// The prefix as printf and a date conversion of the line's own time write it
+static size_t writePlainPrefix(char* line, long long ms, uint32_t threadId, std::string_view threadName)
+{
+    char prefix[kLogPrefixSize + 16];
+    formatDateTimeMs(prefix, ms);
+    const int nameWidth = static_cast<int>(kThreadNameWidth);
+    const int nameLength = static_cast<int>(std::min(threadName.size(), kThreadNameWidth));
+    char* threadPart = prefix + kDateTimeMsLength;
+    const int length = snprintf(threadPart, 48, " %7u %-*.*s ", threadId, nameWidth, nameLength, threadName.data());
+    const size_t start = kLogPrefixSize - kDateTimeMsLength - static_cast<size_t>(length);
+    memcpy(line + start, prefix, kLogPrefixSize - start);
+    return start;
+}
+
+struct PrefixThread
+{
+    uint32_t id;
+    std::string_view name;
+};
+
+// A log's lines: 200000 up to 15 ms apart with pauses, over a midnight, from threads in turn; then older times
+TEST(LogLinePrefixTest, WritesWhatPrintfAndTheDateConversionWrite)
+{
+    const PrefixThread threads[] = {{0, ""},
+                                    {12345, "IbClient"},
+                                    {12345, "IbClien"},
+                                    {12345, "IbClient2"},
+                                    {9999999, "Worker"},
+                                    {10000000, "Worker"},
+                                    {4294967295, "A name longer than the prefix has room for"},
+                                    {4294967295, "A name longer than the room"}};
+    std::vector<long long> times {0};
+    long long at = 1792021267123;
+    uint32_t random = 1;
+    for (int i = 0; i < 200000; ++i)
+    {
+        random = random * 1664525 + 1013904223;
+        at += (random >> 16) % 64 == 0 ? random >> 18 : random >> 28;
+        times.push_back(at);
+    }
+    const long long earlier[] = {at - 1, at - 1000, at - 59999, at - 60000, 951782400007, 951782399999, 0, -1, at};
+    times.insert(times.end(), std::begin(earlier), std::end(earlier));
+    LogLinePrefix prefix;
+    PrefixThread thread = threads[0];
+    for (long long ms : times)
+    {
+        char kept[kLogPrefixSize], plain[kLogPrefixSize];
+        LogThreadText threadText(thread.id, "A name the thread had before this one");
+        threadText.setName(thread.name);
+        ASSERT_EQ(threadText.name(), thread.name.substr(0, kThreadNameWidth));
+        const size_t keptStart = prefix.write(kept, ms, threadText);
+        const size_t plainStart = writePlainPrefix(plain, ms, thread.id, thread.name);
+        ASSERT_EQ(std::string_view(kept + keptStart, kLogPrefixSize - keptStart),
+                  std::string_view(plain + plainStart, kLogPrefixSize - plainStart)) << ms;
+        random = random * 1664525 + 1013904223;
+        if ((random >> 16) % 16 == 0)
+            thread = threads[(random >> 24) % std::size(threads)];
+    }
+}
+
 static void logFromNamedThread()
 {
     setThreadName("LogTestThread");
-    LOG("named thread %u", logThreadId());
+    LOG("named thread %u", currentThreadId());
 }
 
 static void logAcrossRename()
@@ -1063,12 +1232,13 @@ TEST_F(LogTest, OtherThreadLogsAfterLoggerEnded)
     const std::string text = logged();
     EXPECT_EQ(count(text, "thread line before the logger ends"), 2u);
     EXPECT_EQ(count(text, "repeated 2 times: thread line before the logger ends"), 1u);
-    EXPECT_EQ(count(text, "thread line after the logger ended"), 0u);
+    EXPECT_EQ(count(text, "thread line after the logger ended"), 1u);
     EXPECT_LT(text.find("thread line before the logger ends"), text.find("repeated 2 times"));
+    EXPECT_LT(text.find("repeated 2 times"), text.find("thread line after the logger ended"));
     EXPECT_EQ(count(text, "threads still holding a log queue at the logger's end: "), 1u);
 }
 
-TEST_F(LogTest, NewThreadLogsNothingAfterLoggerEnded)
+TEST_F(LogTest, NewThreadLogsAfterLoggerEnded)
 {
     EXPECT_EXIT(
     {
@@ -1079,8 +1249,24 @@ TEST_F(LogTest, NewThreadLogsNothingAfterLoggerEnded)
     testing::ExitedWithCode(0), "");
     const std::string text = logged();
     EXPECT_EQ(count(text, "before the logger ends"), 1u);
-    EXPECT_EQ(count(text, "new thread after the logger ended"), 0u);
+    EXPECT_EQ(count(text, "new thread after the logger ended"), 1u);
     EXPECT_EQ(count(text, "exiting thread after the logger ended"), 1u);
+    EXPECT_LT(text.find("new thread after the logger ended"), text.find("exiting thread after the logger ended"));
+}
+
+// No LOG before the teardown: the logger never starts, and each thread writes its LOGs and LLOGs itself
+TEST_F(LogTest, ThreadsFirstLogsAfterTheLoggerEndedAreWritten)
+{
+    EXPECT_EXIT(
+    {
+        static_cast<void>(freopen(kNullDevice, "w", stdout)); // keeps the threads' lines out of the test's console
+        DestructionManager::manage(5, std::make_shared<LogsFromThreadsAtExit>());
+        exit(0);
+    },
+    testing::ExitedWithCode(0), "");
+    const std::string text = logged();
+    for (int t = 0; t < LogsFromThreadsAtExit::kThreads; ++t)
+        EXPECT_EQ(numberedLinesInOrder(text, fmtStr("late thread %d line ", t)), LogsFromThreadsAtExit::kLines) << t;
 }
 
 TEST_F(LogTest, LogAfterTheLogClosedIsDropped)
@@ -1097,6 +1283,25 @@ TEST_F(LogTest, LogAfterTheLogClosedIsDropped)
     const std::string text = logged();
     EXPECT_EQ(count(text, "before the log closes"), 1u);
     EXPECT_EQ(count(text, "after the log closed"), 0u);
+}
+
+static void programsTerminateHandler()
+{
+    std::abort();
+}
+
+// The logger's end restores the handler it replaced only while the handler is still its own
+TEST_F(LogTest, TheLoggersEndKeepsATerminateHandlerSetAfterItsStart)
+{
+    EXPECT_EXIT(
+    {
+        LOG("starts the logger");
+        std::set_terminate(programsTerminateHandler);
+        DestructionManager::destroyNow();
+        fprintf(stderr, "[handler kept %d]", std::get_terminate() == programsTerminateHandler);
+        exit(0);
+    },
+    testing::ExitedWithCode(0), "\\[handler kept 1\\]");
 }
 
 TEST_F(LogTest, LlogWritesWhatLogWritesWithoutTheAsyncLogger)
@@ -1145,30 +1350,25 @@ TEST_F(LogTest, LlogWithoutTheAsyncLogger)
     EXPECT_LT(text.find("repeated 2 times: same 1"), text.find("fmt 2 two"));
 }
 
-// Takes the lock Quill's logger thread takes at its start (BackendWorkerLock), as a second copy of Quill would
-static void holdQuillBackendLock()
-{
-#ifdef _WIN32
-    CreateMutexA(nullptr, TRUE, ("Local\\QuillBackendLock" + std::to_string(GetCurrentProcessId())).c_str());
-#else
-    const std::string path = "/tmp/QuillBackendLock" + std::to_string(getpid());
-    flock(open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644), LOCK_EX);
-#endif
-}
-
-TEST_F(LogTest, ASecondQuillLoggerThreadIsReported)
+// A rename ends a run of synchronous repeats, and their count is written under the name the lines had
+TEST_F(LogTest, LlogRepeatCountKeepsTheNameBeforeARename)
 {
     EXPECT_EXIT(
     {
-        holdQuillBackendLock();
-        LOG("first line");
-        LOG("second line");
+        setThreadName("BeforeRename");
+        for (int i = 0; i < 3; ++i)
+            LLOG("same %d", 1);
+        setThreadName("AfterRename");
+        LLOG("same %d", 1);
+        LLOG("other line");
         exit(0);
     },
     testing::ExitedWithCode(0), "");
     const std::string text = logged();
-    EXPECT_EQ(count(text, "Duplicate backend worker thread detected"), 1u);
-    EXPECT_TRUE(linesInOrder(text, {"first line", "second line"}));
+    EXPECT_EQ(count(text, fmtStr(" %-20s same 1\n", "BeforeRename")), 1u);
+    EXPECT_EQ(count(text, fmtStr(" %-20s repeated 2 times: same 1\n", "BeforeRename")), 1u);
+    EXPECT_EQ(count(text, fmtStr(" %-20s same 1\n", "AfterRename")), 1u);
+    EXPECT_EQ(count(text, fmtStr(" %-20s other line\n", "AfterRename")), 1u);
 }
 
 TEST_F(LogTest, LogFlushWritesTheSyncRepeatCount)
@@ -1654,6 +1854,64 @@ TEST_F(LogTest, LineTooBigForTheQueueWhileTheLoggerStarts)
     EXPECT_TRUE(linesInOrder(logged(), {"queued while the logger starts", "big " + std::string(20000, 'b')}));
 }
 
+static std::atomic<bool> gMarkerQueued {false};
+static std::atomic<bool> gMarkerWritten {false};
+static std::atomic<int> gFlushSawMarker {-1};
+static std::thread gMarkerThread;
+static std::thread gFlushThread;
+
+static void noteMarker(uint32_t, std::string_view, std::string_view message)
+{
+    if (message == "marker queued while the logger starts")
+        gMarkerWritten.store(true);
+}
+
+// Alive until the flush returned: an ending thread writes its own queued lines
+static void queueMarker()
+{
+    LOG("marker queued while the logger starts");
+    gMarkerQueued.store(true);
+    while (gFlushSawMarker.load() < 0)
+        std::this_thread::yield();
+}
+
+static void flushFromAnotherThread()
+{
+    LOG();
+    gFlushSawMarker.store(gMarkerWritten.load() ? 1 : 0);
+}
+
+// One thread queues a line and another flushes while the starting LOG is held; a flush returning early returns in 50 ms
+static void flushWhileStarting(LogTransition transition)
+{
+    if (transition != LogTransition::AsyncStart)
+        return;
+    gMarkerThread = std::thread(queueMarker);
+    while (!gMarkerQueued.load())
+        std::this_thread::yield();
+    gFlushThread = std::thread(flushFromAnotherThread);
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+    while (gFlushSawMarker.load() < 0 && std::chrono::steady_clock::now() < until)
+        std::this_thread::yield();
+}
+
+// A flush returns once every line queued before it is written, also those other threads queued while the logger starts
+TEST_F(LogTest, FlushWhileTheLoggerStartsWritesOtherThreadsLines)
+{
+    EXPECT_EXIT(
+    {
+        static_cast<void>(freopen(kNullDevice, "w", stdout)); // keeps the lines out of the test's console
+        setLogLineHook(noteMarker);
+        setLogTransitionHook(flushWhileStarting);
+        LOG("starting line");
+        gMarkerThread.join();
+        gFlushThread.join();
+        fprintf(stderr, "[flush saw the marker %d]", gFlushSawMarker.load());
+        exit(0);
+    },
+    testing::ExitedWithCode(0), "\\[flush saw the marker 1\\]");
+}
+
 static std::atomic<bool> gRaceGo {false};
 
 static void logLinesAtTheGo(int thread, int lines)
@@ -1771,6 +2029,168 @@ TEST_F(LogTest, ThreadEndingBeforeTheLoggerReadsWritesALongQueue)
     EXPECT_EQ(count(text, "after the thread ended"), 1u);
 }
 
+static void logTwoEmptyLines()
+{
+    LOG("");
+    LOG("");
+    LOG("after the empty lines");
+}
+
+static std::atomic<int> gEmptyLines {0};
+
+static void countEmptyLines(uint32_t, std::string_view, std::string_view message)
+{
+    if (message.empty())
+        ++gEmptyLines;
+}
+
+// The thread writes its own queued lines as it ends, a count of one written as the empty line itself
+TEST_F(LogTest, ThreadEndingBeforeTheLoggerReadsWritesARepeatedEmptyLine)
+{
+    EXPECT_EXIT(
+    {
+        setLogLineHook(countEmptyLines);
+        gHoldLoggerStart.store(true);
+        setLogTransitionHook(holdLoggerStart);
+        std::thread(logTwoEmptyLines).join();
+        gHoldLoggerStart.store(false);
+        LOG();
+        fprintf(stderr, "[empty lines %d]", gEmptyLines.load());
+        exit(0);
+    },
+    testing::ExitedWithCode(0), "\\[empty lines 2\\]");
+}
+
+// The logger thread reads the queue's blocks only once the thread grew it
+static void logOverSeveralQueueBlocks()
+{
+    for (int i = 0; i < 300; ++i)
+        LOG("growing line %d", i);
+    gHoldLoggerStart.store(false);
+    LOG();
+}
+
+// Quill reports each new block of a thread's queue as it reads it; that is no line of the log
+TEST_F(LogTest, AGrowingQueueWritesNoQuillLine)
+{
+    EXPECT_EXIT(
+    {
+        static_cast<void>(freopen(kNullDevice, "w", stdout)); // keeps the thread's lines out of the test's console
+        setLogQueueCapacity(2 * 1024, 16 * 1024);
+        gHoldLoggerStart.store(true);
+        setLogTransitionHook(holdLoggerStart);
+        std::thread(logOverSeveralQueueBlocks).join();
+        exit(0);
+    },
+    testing::ExitedWithCode(0), "");
+    const std::string text = logged();
+    EXPECT_EQ(count(text, "growing line 299\n"), 1u);
+    EXPECT_EQ(count(text, "Quill"), 0u);
+}
+
+// As a synchronous line: a message that ends its line itself gets no empty line after it
+TEST_F(LogTest, AMessageEndingItsLineGetsNoEmptyLineAfterIt)
+{
+    EXPECT_EXIT(
+    {
+        LOG("ends its line\n");
+        LOG("the next line");
+        LOG();
+        exit(0);
+    },
+    testing::ExitedWithCode(0), "");
+    const std::string text = logged();
+    EXPECT_EQ(count(text, "ends its line\n"), 1u);
+    EXPECT_EQ(count(text, "ends its line\n\n"), 0u);
+}
+
+// Fills the 2, 4 and 8 KiB blocks of the queue, so the next record makes the 16 KiB block, which has room for 12 KiB
+static void logLargeRecordsAfterTheQueueGrew()
+{
+    for (int i = 0; i < 450; ++i)
+        LOG("fill %d", i);
+    LOG("first big {}", std::string(12000, 'a'));
+    gHoldLoggerStart.store(false);
+    LOG();
+    LOG("second big {}", std::string(6000, 'b'));
+    LOG();
+}
+
+// Twice what the largest queue holds, while the logger thread has not started reading
+static void fillTheQueueBeforeTheLoggerReads()
+{
+    for (int i = 0; i < 1000; ++i)
+        LOG("filling line %d", i);
+    gHoldLoggerStart.store(false);
+    LOG();
+}
+
+// A thread whose queue is full before the logger thread reads writes its queued lines itself instead of waiting
+TEST_F(LogTest, AQueueFullBeforeTheLoggerReadsIsWrittenByItsThread)
+{
+    EXPECT_EXIT(
+    {
+        static_cast<void>(freopen(kNullDevice, "w", stdout)); // keeps the thread's lines out of the test's console
+        setLogQueueCapacity(2 * 1024, 16 * 1024);
+        gHoldLoggerStart.store(true);
+        setLogTransitionHook(holdLoggerStart);
+        std::thread(fillTheQueueBeforeTheLoggerReads).join();
+        exit(0);
+    },
+    testing::ExitedWithCode(0), "");
+    const std::string text = logged();
+    for (int i = 0; i < 1000; ++i)
+        EXPECT_EQ(count(text, fmtStr("filling line %d\n", i)), 1u) << "line " << i;
+    EXPECT_TRUE(linesInOrder(text, {"filling line 0", "filling line 500", "filling line 999"}));
+}
+
+// Renames between the lines, so that one of them finds the queue full before the logger thread reads
+static void renameWhileFillingTheQueue()
+{
+    const std::string longName(100, 'n');
+    for (int i = 0; i < 1000; ++i)
+    {
+        LOG("renamed line %d", i);
+        setThreadName(longName.c_str());
+    }
+    gHoldLoggerStart.store(false);
+    LOG();
+}
+
+TEST_F(LogTest, ARenameThatFindsTheQueueFullBeforeTheLoggerReadsWritesTheQueuedLines)
+{
+    EXPECT_EXIT(
+    {
+        static_cast<void>(freopen(kNullDevice, "w", stdout)); // keeps the thread's lines out of the test's console
+        setLogQueueCapacity(2 * 1024, 16 * 1024);
+        gHoldLoggerStart.store(true);
+        setLogTransitionHook(holdLoggerStart);
+        std::thread(renameWhileFillingTheQueue).join();
+        exit(0);
+    },
+    testing::ExitedWithCode(0), "");
+    const std::string text = logged();
+    EXPECT_EQ(count(text, "renamed line 999\n"), 1u);
+    EXPECT_EQ(count(text, fmtStr(" %s renamed line 999\n", std::string(20, 'n').c_str())), 1u);
+}
+
+// Quill keeps the last record read, so one over half the largest queue would leave the next large one no room
+TEST_F(LogTest, RecordsOverHalfTheLargestQueueAreWrittenSynchronously)
+{
+    EXPECT_EXIT(
+    {
+        static_cast<void>(freopen(kNullDevice, "w", stdout)); // keeps the thread's lines out of the test's console
+        setLogQueueCapacity(2 * 1024, 16 * 1024);
+        gHoldLoggerStart.store(true);
+        setLogTransitionHook(holdLoggerStart);
+        std::thread(logLargeRecordsAfterTheQueueGrew).join();
+        exit(0);
+    },
+    testing::ExitedWithCode(0), "");
+    EXPECT_TRUE(linesInOrder(logged(), {"fill 449", "first big " + std::string(12000, 'a'),
+                                        "second big " + std::string(6000, 'b')}));
+}
+
 #if defined(_WIN32) || defined(__linux__)
 static size_t pageSize()
 {
@@ -1781,16 +2201,19 @@ static size_t pageSize()
 #endif
 }
 
-static bool pageIsInMemory(const unsigned char* page)
+// 1 or 0, or -1 when the system could not tell
+static int pageIsInMemory(const unsigned char* page)
 {
 #ifdef _WIN32
     PSAPI_WORKING_SET_EX_INFORMATION info {};
     info.VirtualAddress = const_cast<unsigned char*>(page);
-    QueryWorkingSetEx(GetCurrentProcess(), &info, sizeof(info));
+    if (!QueryWorkingSetEx(GetCurrentProcess(), &info, sizeof(info)))
+        return -1;
     return info.VirtualAttributes.Valid != 0;
 #else
     unsigned char state = 0;
-    mincore(const_cast<unsigned char*>(page), 1, &state);
+    if (mincore(const_cast<unsigned char*>(page), 1, &state) != 0)
+        return -1;
     return (state & 1) != 0;
 #endif
 }
@@ -1805,7 +2228,7 @@ TEST_F(LogTest, LoggerThreadFaultsInTheRestOfAThreadsQueue)
         LOG("first line of the queue");
         const logdetail::Writer& writer = *logdetail::tWriter;
         const unsigned char* lastPage = writer.storage + writer.mask + 1 - pageSize();
-        const bool before = pageIsInMemory(lastPage);
+        const int before = pageIsInMemory(lastPage);
         gHoldLoggerStart.store(false);
         LOG();
         fprintf(stderr, "[before %d after %d]", before, pageIsInMemory(lastPage));
@@ -1927,8 +2350,7 @@ TEST_F(LogTest, ThreadsLoggingThroughTheLoggersEndLeaveNoGaps)
         ASSERT_NE(at, std::string::npos);
         const long lines = strtol(text.c_str() + at + summary.size(), nullptr, 10);
         const int written = hardLinesInOrder(text, t);
-        EXPECT_GT(written, 0) << "thread " << t;
-        EXPECT_LE(written, lines) << "thread " << t;
+        EXPECT_EQ(written, lines) << "thread " << t;
     }
     EXPECT_EQ(count(text, "threads still holding a log queue at the logger's end: "), 1u);
 }
@@ -2157,6 +2579,31 @@ TEST_F(LogTest, EachRunIsAppendedAfterItsStartLine)
     EXPECT_EQ(count(text, "--gtest_internal_run_death_test"), 0u);
 }
 
+// The logger thread opens the file after the first line was queued; the start line still has that line's time
+TEST_F(LogTest, StartLineHasTheFirstLinesTime)
+{
+    EXPECT_EXIT(
+    {
+        gHoldLoggerStart.store(true);
+        setLogTransitionHook(holdLoggerStart);
+        LOG("queued before the file opens");
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        gHoldLoggerStart.store(false);
+        LOG();
+        exit(0);
+    },
+    testing::ExitedWithCode(0), "");
+    const std::string text = logged();
+    const size_t start = text.find("==== log start, pid ");
+    const size_t first = text.find("queued before the file opens");
+    ASSERT_NE(start, std::string::npos);
+    ASSERT_NE(first, std::string::npos);
+    const size_t startLine = text.rfind('\n', start) == std::string::npos ? 0 : text.rfind('\n', start) + 1;
+    const size_t firstLine = text.rfind('\n', first) + 1;
+    // The date and the time to the millisecond
+    EXPECT_EQ(text.substr(startLine, 23), text.substr(firstLine, 23));
+}
+
 // An appended file past 100 MB is moved aside, named after its first line's time, and the run starts a new one
 TEST_F(LogTest, LargeLogFileIsMovedAside)
 {
@@ -2279,21 +2726,8 @@ struct CapturedLine
 
 static std::mutex gCapturedMutex;
 static std::vector<CapturedLine> gCaptured;
-static const std::string_view kHoldTheCheck = "hold the check";
 static const std::string_view kStraddlingRecord = "straddling record";
 static const std::string_view kHoldTheLoggerThread = "hold the logger thread";
-
-// Inside the logger thread's check of pending counts: the late repeats stop, then the check is held half a second
-static void stopLateRepeatsAndHoldTheCheck()
-{
-    // Only while the repeater runs: once the case ended, the holder's exit can write this count too
-    int repeating = 1;
-    if (!gStep.compare_exchange_strong(repeating, 2))
-        return;
-    while (gStep.load() == 2)
-        std::this_thread::yield();
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
-}
 
 // The logger thread has read the line's record and checks no pending count until released
 static void holdTheLoggerThread()
@@ -2310,9 +2744,6 @@ static void captureLine(uint32_t threadId, std::string_view threadName, std::str
         std::lock_guard lock(gCapturedMutex);
         gCaptured.push_back({threadId, std::string(threadName), std::string(message)});
     }
-    // Written late, the count ends in " (the last N s earlier)"
-    if (message.starts_with("repeated 2 times: hold the check"))
-        stopLateRepeatsAndHoldTheCheck();
     if (message == kStraddlingRecord || message == kHoldTheLoggerThread)
         holdTheLoggerThread();
     if (message.starts_with("slow line "))
@@ -2341,7 +2772,7 @@ protected:
     static std::vector<std::string> linesOf(void (*body)())
     {
         uint32_t id = 0;
-        std::thread thread([&id, body] { id = logThreadId(); body(); });
+        std::thread thread([&id, body] { id = currentThreadId(); body(); });
         thread.join();
         LOG();
         std::vector<std::string> lines;
@@ -2813,7 +3244,7 @@ TEST_F(LogLinesTest, IdleCountFollowsALineThatWaitsToBeWritten)
     std::thread slow(logSlowLines);
     slow.join();
     uint32_t id = 0;
-    std::thread repeater([&id] { id = logThreadId(); repeatThenWaitForTheCount(); });
+    std::thread repeater([&id] { id = currentThreadId(); repeatThenWaitForTheCount(); });
     EXPECT_TRUE(waitForLoggerThreadRepeats("repeat behind slow lines", 2));
     gStep.store(2);
     repeater.join();
@@ -2884,61 +3315,6 @@ TEST_F(LogLinesTest, RepeatsEndAtARename)
     }
     const std::vector<std::string> expectedNames {"BeforeRepeats", "BeforeRepeats", "AfterRepeats"};
     EXPECT_EQ(names, expectedNames);
-}
-
-static void repeatUntilTheCheckStopsIt()
-{
-    LOG("late repeat");
-    gStep.store(1);
-    while (gStep.load() == 1)
-    {
-        LOG("late repeat");
-        // Blocks for a moment each time: a loop that never blocks can keep the logger thread from running
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    // The held check sees the count change even when this thread did not run since the check before it
-    LOG("late repeat");
-    int stopped = 2;
-    gStep.compare_exchange_strong(stopped, 3);
-    while (gStep.load() != 4)
-        std::this_thread::yield();
-}
-
-static void repeatHoldTheCheck()
-{
-    for (int i = 0; i < 3; ++i)
-        LOG(kHoldTheCheck);
-    while (gStep.load() != 4)
-        std::this_thread::yield();
-}
-
-// The check that writes kHoldTheCheck's count stops the late repeats and is held; the next one writes their count late
-TEST_F(LogLinesTest, LateCountSaysWhenItsLastRepeatWas)
-{
-    // A count overdue at the held check would be written on time, without the words awaited here
-    setRepeatCountDelays(100, kRepeatCountMaxMs);
-    gStep.store(0);
-    std::thread repeater(repeatUntilTheCheckStopsIt);
-    while (gStep.load() == 0)
-        std::this_thread::yield();
-    // Its queue is newer, so the check reaches it before the repeater's
-    std::thread holder(repeatHoldTheCheck);
-    const auto until = std::chrono::steady_clock::now() + kLoggerThreadWait;
-    bool late = false;
-    while (!late && std::chrono::steady_clock::now() < until)
-    {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        std::lock_guard lock(gCapturedMutex);
-        for (const CapturedLine& line : gCaptured)
-        {
-            const bool suffixed = line.message.find(": late repeat (the last ") != std::string::npos;
-            late = late || (suffixed && line.message.ends_with(" s earlier)"));
-        }
-    }
-    EXPECT_TRUE(late);
-    gStep.store(4);
-    repeater.join();
-    holder.join();
 }
 
 // A chain of calls passing an FmtArgs on, as a library's log callbacks do; below 0 the last one drops the line
@@ -3023,6 +3399,73 @@ TEST_F(LogLinesTest, FmtArgsLevelStartsTheLine)
 {
     const std::vector<std::string> expected {"[WARN] order 7 rejected", "[WARN] counter 4", "[WARN] plain"};
     EXPECT_EQ(linesOf(logWithLevelThroughFmtArgs), expected);
+}
+
+#if defined(_WIN32) || defined(__linux__)
+// An int underneath on every compiler: g++ and clang give such an enum an unsigned type, which %.*s refuses
+enum PrecisionOfThree : int { kThreeChars = 3 };
+
+// "ABC" ends a readable page, and the page after it cannot be read
+static void logBoundedTextAtThePageEnd()
+{
+    const size_t page = pageSize();
+#ifdef _WIN32
+    auto* pages = static_cast<char*>(VirtualAlloc(nullptr, 2 * page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    DWORD previous = 0;
+    VirtualProtect(pages + page, page, PAGE_NOACCESS, &previous);
+#else
+    void* mapped = mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    auto* pages = static_cast<char*>(mapped);
+    mprotect(pages + page, page, PROT_NONE);
+#endif
+    char* text = pages + page - 3;
+    memcpy(text, "ABC", 3);
+    fmtLog(0, "%.*s", 3, text);
+    fmtLog(0, "short %.*s", static_cast<short>(3), text);
+    fmtLog(0, "enum %.*s", kThreeChars, text);
+    LOG("direct enum %.*s", kThreeChars, text);
+#ifdef _WIN32
+    VirtualFree(pages, 0, MEM_RELEASE);
+#else
+    munmap(pages, 2 * page);
+#endif
+}
+
+TEST_F(LogLinesTest, FmtArgsReadAPrecisionBoundedTextNoFurther)
+{
+    EXPECT_EQ(linesOf(logBoundedTextAtThePageEnd),
+              (std::vector<std::string> {"ABC", "short ABC", "enum ABC", "direct enum ABC"}));
+}
+#endif
+
+// The second empty line is a repeat of the first, and a count of one is written as the line itself
+TEST_F(LogLinesTest, TwoEmptyLinesInARow)
+{
+    const std::vector<std::string> expected {"", "", "after the empty lines"};
+    EXPECT_EQ(linesOf(logTwoEmptyLines), expected);
+}
+
+// 70 numbers, a record larger than the thread's buffer for one that misses the ring, as a thread's first LOG does
+template <size_t... I>
+static void logManyNumbers(std::index_sequence<I...>)
+{
+    fmtLog(0,
+           "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} "
+           "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+           static_cast<double>(I)...);
+}
+
+static void logManyNumbersFirst()
+{
+    logManyNumbers(std::make_index_sequence<70> {});
+}
+
+TEST_F(LogLinesTest, FmtArgsWithManyNumbersAsAThreadsFirstLog)
+{
+    std::string expected = "0";
+    for (int i = 1; i < 70; ++i)
+        expected += " " + std::to_string(i);
+    EXPECT_EQ(linesOf(logManyNumbersFirst), std::vector<std::string> {expected});
 }
 
 static void logDroppedThroughFmtArgs()

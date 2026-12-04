@@ -151,7 +151,7 @@ private:
 
 // process or thread related utils
 unsigned currentProcessId();
-unsigned currentThreadId();
+FIRST_LOG_CODE unsigned currentThreadId(); // the operating system's ID of the calling thread, as Quill records it
 void setThreadName(const char* threadName);
 FIRST_LOG_CODE const char* givenThreadName(); // what setThreadName last gave the calling thread, "" if nothing
 FIRST_LOG_CODE void setThreadNameListener(void (*listener)(const char* threadName));

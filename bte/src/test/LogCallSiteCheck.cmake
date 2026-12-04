@@ -1,7 +1,7 @@
 # cmake -DTOOL=<objdump or llvm-objdump> -DOBJECT=<LogCallSites object> [-DEXTRA_ALLOWED=<symbol>] -P <this file>
-# Fails when a logCallSite function reads the counter other than once inline (none when kLogMode 0 leaves it a bare
-# return), or calls or jumps anywhere but LOG's cold path, submitRecord; or when a logCallSiteOne
-# function, whose record has text or a custom type, reads the counter or makes other than exactly one call
+# Fails when a logCallSite function reads the counter other than inline, once for its record and once for a repeat (none
+# when kLogMode 0 leaves it a bare return), or calls or jumps anywhere but LOG's cold path, afterFastWrite; or when a
+# logCallSiteOne function, whose record has text or a custom type, reads the counter or makes other than exactly one call
 cmake_minimum_required(VERSION 3.28) # without it, -P runs the script with CMake's old policies and no IN_LIST
 
 macro(objdumpLines var)
@@ -34,7 +34,7 @@ foreach (line IN LISTS symbols)
 endforeach()
 objdumpLines(lines -d -r --no-show-raw-insn)
 
-set(allowed "submitRecord")
+set(allowed "afterFastWrite")
 # The format argument index ARM64 MSVC does not inline
 set(oneCallAllowed "_Format_arg_index@std@@")
 if (EXTRA_ALLOWED)
@@ -148,8 +148,8 @@ checkPending()
 foreach (base IN LISTS zeroCallSites)
   if (NOT base IN_LIST found)
     list(APPEND failures "${base}: not in ${OBJECT}")
-  elseif (NOT reads_${base} EQUAL 1 AND NOT (reads_${base} EQUAL 0 AND bareReturn_${base}))
-    list(APPEND failures "${base}: ${reads_${base}} counter reads, not one")
+  elseif (NOT reads_${base} MATCHES "^[12]$" AND NOT (reads_${base} EQUAL 0 AND bareReturn_${base}))
+    list(APPEND failures "${base}: ${reads_${base}} counter reads, not one or two")
   endif()
 endforeach()
 foreach (base IN LISTS oneCallSites)

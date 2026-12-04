@@ -1,5 +1,7 @@
 #pragma once
 #include "format.h"
+#include "date.h"
+#include <string.h>
 
 void logSync(long long timeTick, std::string_view msg);
 void flushSyncLog();
@@ -12,17 +14,65 @@ extern bool AsyncLogSilent; // if set, logger discards logged messages
 static const size_t kLogPrefixSize = 64;
 static const size_t kThreadNameWidth = 20;
 
-// The calling thread's id, as Quill records it
-FIRST_LOG_CODE uint32_t logThreadId();
+// A thread's ID and name as a line shows them, " 12345 IbClient             ", made once: a line only copies them
+struct LogThreadText
+{
+    LogThreadText(uint32_t threadId, std::string_view threadName);
+    void setName(std::string_view threadName);
+
+    std::string_view name() const
+    {
+        return {text + sizeof(text) - 1 - kThreadNameWidth, nameLength};
+    }
+
+    uint32_t id;
+    uint8_t nameLength = 0;
+    uint8_t size;
+    char text[1 + 10 + 1 + kThreadNameWidth + 1]; // ends at the array's end
+};
+
+// A line's date and time, kept as text: a date conversion is heavy math, so it runs once a minute, not for each line
+class LogLinePrefix
+{
+public:
+    // "2026-10-14 23:41:07.123   12345 IbClient             " to end at line + kLogPrefixSize; returns where it starts
+    size_t write(char* line, long long ms, const LogThreadText& thread)
+    {
+        // Unsigned: a time before the kept minute is of another minute too
+        if (static_cast<unsigned long long>(ms) - static_cast<unsigned long long>(minuteStartMs) >= kMsInMinute)
+            setMinute(ms);
+        const unsigned inMinute = static_cast<unsigned>(ms - minuteStartMs);
+        const unsigned seconds = inMinute / 1000;
+        const unsigned milli = inMinute % 1000;
+        // The whole array, for a copy of a constant size: the date covers what is before the thread's text
+        memcpy(line + kLogPrefixSize - sizeof(thread.text), thread.text, sizeof(thread.text));
+        const size_t start = kLogPrefixSize - thread.size - kDateTimeMsLength;
+        memcpy(line + start, minuteText, kDateTimeMsLength);
+        char* tail = line + start + kDateTimeMsLength - 6; // "07.123"
+        tail[0] = static_cast<char>('0' + seconds / 10);
+        tail[1] = static_cast<char>('0' + seconds % 10);
+        tail[3] = static_cast<char>('0' + milli / 100);
+        tail[4] = static_cast<char>('0' + milli / 10 % 10);
+        tail[5] = static_cast<char>('0' + milli % 10);
+        return start;
+    }
+
+private:
+    void setMinute(long long ms);
+
+    static constexpr unsigned kMsInMinute = 60000;
+    long long minuteStartMs = 0;
+    char minuteText[kDateTimeMsLength + 1] = "1970-01-01 00:00:00.000";
+};
 
 // setThreadName's name for the calling thread, from this process's own copy: a crash reads it without allocating
 FIRST_LOG_CODE void readThreadName(char (&name)[kThreadNameWidth + 1]);
 
 // line: kLogPrefixSize bytes for the prefix, the message and '\n'; shared by the logger thread and synchronous writes
-void writeLogLine(std::string& line, double epochSeconds, uint32_t threadId, std::string_view threadName, bool flush);
+// epochMicro: the line's time in microseconds since 1970, as timeMicro() gives it
+void writeLogLine(std::string& line, long long epochMicro, const LogThreadText& thread, bool flush);
 // The same over a caller's buffer, a crash handler's on its stack: `size` bytes and a NUL after them
-void writeLogLine(char* line, size_t size, double epochSeconds, uint32_t threadId, std::string_view threadName,
-                  bool flush);
+void writeLogLine(char* line, size_t size, long long epochMicro, const LogThreadText& thread, bool flush);
 // The logger thread's first poll opens the file before any record is formatted, so a crash never has to
 void openLogFileAhead();
 
@@ -37,12 +87,6 @@ bool crashFlushing();
 constexpr long long kCrashWaitMs = 10000;
 void setCrashWaitMs(long long ms); // tests shorten it
 long long crashWaitMs();
-
-// At the async logger's end: from then on only the calling thread, which runs the exit, logs synchronously
-void stopSyncLog();
-
-// True on every thread but the one that ran stopSyncLog, once it ran
-bool syncLogStopped();
 
 // True once ExitProcess ended the process's other threads where they stood, maybe holding a lock; never on POSIX
 FIRST_LOG_CODE bool processExiting();
@@ -77,7 +121,7 @@ FIRST_LOG_CODE void writeSyncRepeats(bool endRun);
 // The same for a crash: the statement as written stands for the line, so no formatter and no allocator runs
 void writeSyncRepeatsForCrash();
 
-// Set by the async logger from before main to its end: LLOG's records and flushes go to it
+// Set by the async logger from before main on: LLOG's records and flushes go to it
 using LlogRecordSink = void (*)(const unsigned char* record, size_t size);
 void setLlogRedirect(LlogRecordSink sink, void (*flush)());
 // An LLOG's record written synchronously, its repeats counted

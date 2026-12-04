@@ -231,6 +231,7 @@ public:
     _thread_name = get_thread_name();
     _conditional_arg_size_cache.clear();
     _last_event_larger_than_queue = false;
+    _seen_by_backend = false;
     _valid.store(true, std::memory_order_relaxed);
   }
 
@@ -307,6 +308,7 @@ private:
   uint64_t _timestamp_ordering_grace_deadline{0}; /**< backend-owned deadline for the current queue head */
   void* _compact_queue_state{nullptr}; /**< backend-owned, see compact_queue_state() */
   size_t _logger_removal_target{0}; /**< backend-owned, see BackendWorker::_start_logger_removal() */
+  bool _seen_by_backend{false}; /**< the backend listed it since its thread took it; written by both, ordered by the manager's lock */
   QueueType _queue_type;
   bool _last_event_larger_than_queue{false}; /**< frontend only, see drop_event_if_larger_than_queue() */
   std::atomic<bool> _valid{true}; /**< is this context valid, set by the frontend, read by the backend thread */

@@ -16,18 +16,26 @@
 #endif
 #if defined(_WIN32) || defined(__CYGWIN__)
 #define WINDOWS_TSC
+#else
+#define POSIX_TSC
+#endif
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#define ARM64_COUNTER
+#if defined(_MSC_VER) && !defined(__aarch64__)
+#include <intrin.h>
 #endif
 #endif
 #include <chrono>
 #include <limits>
 #include <bit>
 #include <thread>
-#if defined(__linux__) && (defined(__x86_64__) || defined(__i386__))
-#define LINUX_TSC
+#if defined(POSIX_TSC) && defined(__linux__)
 #include <linux/perf_event.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#elif defined(POSIX_TSC) && defined(__APPLE__)
+#include <sys/sysctl.h>
 #endif
 
 typedef boost::int128::uint128 uint128_t;
@@ -69,7 +77,9 @@ union CpuidInfo
     uint32_t reg[4];
 };
 
-#if defined(WINDOWS_TSC) || defined(LINUX_TSC)
+static long long qpcEpochBase(); // has to be the fist function called (calculates tsc offset related to ft)
+
+#if defined(WINDOWS_TSC) || defined(POSIX_TSC)
 #if defined(_MSC_VER) && !defined(__clang__)
 static CpuidInfo cpuid(uint32_t function_id)
 {
@@ -85,7 +95,6 @@ static CpuidInfo cpuid(uint32_t function_id)
     return ret;
 }
 #endif
-static long long qpcEpochBase(); // has to be the fist function called (calculates tsc offset related to ft)
 
 static bool supports_constant_tsc()
 {
@@ -178,15 +187,32 @@ static unsigned long long qpc()
     unsigned tmp;
     return __rdtscp(&tmp);
 }
-#elif defined(LINUX_TSC)
+#elif defined(POSIX_TSC)
 static unsigned long long qpc()
 {
     unsigned tmp;
     return __rdtscp(&tmp);
 }
 
-// The kernel's own TSC rate: a perf event's mmap page converts ticks to ns with time_mult and time_shift
-static uint64_t tsc_frequency_from_perf()
+static long long epochNs()
+{
+    timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return ts.tv_sec * FREQ_1GHz + ts.tv_nsec;
+}
+
+#if defined(__APPLE__)
+static uint64_t tsc_frequency_from_kernel()
+{
+    uint64_t freq = 0;
+    size_t size = sizeof(freq);
+    if (sysctlbyname("machdep.tsc.frequency", &freq, &size, nullptr, 0) != 0)
+        return 0;
+    return freq;
+}
+#elif defined(__linux__)
+// A perf event's mmap page converts ticks to ns with time_mult and time_shift
+static uint64_t tsc_frequency_from_kernel()
 {
     perf_event_attr attr = {};
     attr.size = sizeof(attr);
@@ -208,6 +234,12 @@ static uint64_t tsc_frequency_from_perf()
     munmap(page, pageSize);
     return freq;
 }
+#else
+static uint64_t tsc_frequency_from_kernel()
+{
+    return 0;
+}
+#endif
 
 static long long monotonicRawNs()
 {
@@ -229,11 +261,40 @@ static uint64_t tsc_frequency_measured()
 
 static unsigned long long qpf()
 {
-    if (const uint64_t freq = tsc_frequency_from_perf())
+    if (const uint64_t freq = tsc_frequency_from_kernel())
         return freq;
     if (const uint64_t freq = supports_constant_tsc() ? tsc_frequency_from_cpuid() : 0)
         return freq;
     return tsc_frequency_measured();
+}
+#elif defined(ARM64_COUNTER)
+// The CPU's virtual counter (CNTVCT_EL0) and its ticks in a second (CNTFRQ_EL0)
+static unsigned long long qpc()
+{
+#if defined(__aarch64__)
+    uint64_t value;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(value));
+    return value;
+#else
+    return static_cast<unsigned long long>(_ReadStatusReg(ARM64_SYSREG(3, 3, 14, 0, 2)));
+#endif
+}
+
+static unsigned long long qpf()
+{
+#if defined(__aarch64__)
+    uint64_t freq;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+    return freq;
+#else
+    return static_cast<unsigned long long>(_ReadStatusReg(ARM64_SYSREG(3, 3, 14, 0, 0)));
+#endif
+}
+
+// time.cpp's clock, which every system has: it was set from the system time at its first call
+static long long epochNs()
+{
+    return ::ticksToNano(::timeTicks());
 }
 #else
 // No TSC to read: the clock is time.cpp's own, so its epoch base applies as it is
@@ -278,7 +339,7 @@ long long debug_getQpcFreq()
 
 long long debug_qpcEpochBase()
 {
-#if defined(WINDOWS_TSC) || defined(LINUX_TSC)
+#if defined(WINDOWS_TSC) || defined(POSIX_TSC) || defined(ARM64_COUNTER)
     return qpcEpochBase();
 #else
     return ::debug_qpcEpochBase();
@@ -296,20 +357,19 @@ static long long NOINLINE calcQpcEpochBase()
     base *= qpcFreq;
     base /= FREQ_10MHz;
     return static_cast<long long>(base);
-#elif defined(LINUX_TSC)
+#elif defined(POSIX_TSC) || defined(ARM64_COUNTER)
     // A stop between the two counter reads around the system time puts the clock off by half the stop: the tightest wins
     long long at = 0, ns = 0, gap = std::numeric_limits<long long>::max();
     long long before = static_cast<long long>(qpc());
     for (int i = 0; i < 3; ++i)
     {
-        timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
+        const long long now = epochNs();
         const long long after = static_cast<long long>(qpc());
         if (after - before < gap)
         {
             gap = after - before;
             at = before + gap / 2;
-            ns = ts.tv_sec * FREQ_1GHz + ts.tv_nsec;
+            ns = now;
         }
         before = after;
     }
@@ -351,8 +411,8 @@ long long tscToQpc(long long t) // see tscRawToQpcRaw for full calculation
     auto h = mullhi_s64(t, tscScale);
     assert(*RtlpHypervisorSharedUserVa_tscBias == 0 && *SharedUserData_qpcShift == 0);
     return h;
-#elif defined(LINUX_TSC)
-    return static_cast<long long>(int128_t(t) * FREQ_1GHz / qpcFreq);
+#elif defined(POSIX_TSC) || defined(ARM64_COUNTER)
+    return static_cast<long long>(int128_t(t) * ::debug_getQpcFreq() / qpcFreq);
 #else
     return t;
 #endif
@@ -363,7 +423,7 @@ long long tscRawToQpcRaw(long long t) // QueryPerformanceCounter uses this logic
 #if defined(WINDOWS_TSC)
     // in full: (tscToQpc(t) + *RtlpHypervisorSharedUserVa_tscBias + qpcBias) >> *SharedUserData_qpcShift
     return tscToQpc(t) + qpcBias;
-#elif defined(LINUX_TSC)
+#elif defined(POSIX_TSC) || defined(ARM64_COUNTER)
     return ::debug_qpcEpochBase() + tscToQpc(t - qpcEpochBase()); // both clocks count from the same UTC epoch
 #else
     return t;
@@ -375,8 +435,8 @@ long long qpcToTsc(long long t)
 #if defined(WINDOWS_TSC)
     // Less precise 3x faster (15x on 32bit x86): return ::ticksToTime(t) * qpcFreq
     return static_cast<long long>((uint128_t((unsigned long long)t) << 64) / tscScale);
-#elif defined(LINUX_TSC)
-    return static_cast<long long>(int128_t(t) * qpcFreq / FREQ_1GHz);
+#elif defined(POSIX_TSC) || defined(ARM64_COUNTER)
+    return static_cast<long long>(int128_t(t) * qpcFreq / ::debug_getQpcFreq());
 #else
     return t;
 #endif

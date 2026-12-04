@@ -85,6 +85,13 @@ time_t getEodTimeForDate(int date); // return 23:59:00 timestamp for the request
 struct tm* gmtime_x(const time_t* t, struct tm* tp); // equivalent to gmtime_r, but works on any timestamp (also faster by 50%)
 struct tm* gmtime_r_chrono(const time_t* t, struct tm* tp); // equivalent to gmtime_r, implemented using std::chrono
 
+// seconds that local time is ahead of UTC at time t (negative to the west of UTC)
+long long localTimeOffset(time_t t);
+
+// writes "2026-10-14 23:41:07.123" for milliseconds from unix epoch (UTC): kDateTimeMsLength characters, no trailing \0
+constexpr size_t kDateTimeMsLength = 23;
+void formatDateTimeMs(char* out, long long ms);
+
 #ifdef _WIN32
 static inline tm* localtime_r(const time_t* t, tm* tmp)
 {

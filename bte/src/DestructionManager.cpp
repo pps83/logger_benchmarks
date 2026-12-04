@@ -5,6 +5,10 @@
 #include <vector>
 #include <assert.h>
 #include <stdlib.h>
+#if defined(__MINGW32__) && !defined(__MINGW64__)
+#include <stdio.h>
+#include <thread>
+#endif
 
 struct DestructionManagerImpl
 {
@@ -62,10 +66,36 @@ struct DestructionManagerImpl
     }
 };
 
+#if defined(__MINGW32__) && !defined(__MINGW64__)
+struct EndsWithItsThread
+{
+    ~EndsWithItsThread()
+    {
+    }
+};
+
+// 32-bit MinGW calls atexit at a process's first float format and first thread_local destructor, and atexit waits
+// while exit() runs, so a thread that the exit joins must not make either. The thread id makes libgcc's thread key
+// before libstdc++'s: made during the exit, it would get the slot that libstdc++ frees there
+static bool makeRuntimesFirstCalls()
+{
+    char number[32];
+    snprintf(number, sizeof(number), "%f", 0.0);
+    static_cast<void>(std::this_thread::get_id());
+    thread_local EndsWithItsThread first;
+    static_cast<void>(first);
+    return true;
+}
+#endif
+
 // Created on first use, so registrations from earlier initializers are not lost
 static DestructionManagerImpl& destructionManager()
 {
     static DestructionManagerImpl instance;
+#if defined(__MINGW32__) && !defined(__MINGW64__)
+    // After the instance: what the calls register, the end of the main thread's thread_locals too, ends before it
+    [[maybe_unused]] static const bool firstCallsMade = makeRuntimesFirstCalls();
+#endif
     return instance;
 }
 

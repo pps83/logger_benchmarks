@@ -66,12 +66,14 @@ TEST_CASE("validate_options_rejects_a_spin_wait_duration_outside_0_to_1ms")
 #endif
 }
 
+#if !defined(QUILL_NO_EXCEPTIONS)
 static void no_compact_decoder(std::byte*&, quill::DynamicFormatArgStore&, quill::detail::ThreadContext&,
                                quill::MacroMetadata const*&)
 {
 }
 
 static void no_compact_queue_end(quill::detail::ThreadContext&) {}
+#endif
 
 TEST_CASE("validate_options_rejects_a_compact_decoder_without_compact_queue_end")
 {

@@ -100,6 +100,7 @@ void printfMoreConversionsThanArguments();
 void printfMoreArgumentsThanConversions();
 void printfPercentNIsNotAllowed();
 void printfArgumentDoesNotMatchItsConversion();
+void printfPercentStartsNoConversionWritePercentPercent();
 void printfPercentPOfAStringIsNotSupported();
 
 // The format's kind, checked as LOG checks its format
@@ -135,6 +136,9 @@ consteval Kind checkedKind(std::string_view text)
         break;
     case logdetail::PrintfCheck::Mismatch:
         printfArgumentDoesNotMatchItsConversion();
+        break;
+    case logdetail::PrintfCheck::LonePercent:
+        printfPercentStartsNoConversionWritePercentPercent();
         break;
     }
     // A string's text is copied, so %p would print the copy's address
@@ -433,10 +437,42 @@ void format(const FmtArgs& args, std::string& out)
     }(std::index_sequence_for<D...> {});
 }
 
+// An argument's value as a %.*s precision, read as its own type: a short, a char or an enum is promoted to an int
+template <typename D>
+long long integerOf(const void* value)
+{
+    if constexpr (std::is_integral_v<D> || std::is_enum_v<D>)
+        return static_cast<long long>(*static_cast<const D*>(value));
+    else
+        return 0;
+}
+
+// A C string under %.Ns or %.*s is read up to N chars at most, as printf reads it, so it needs no terminator
+template <typename D>
+Stored<D> storedBounded(const void* value, logdetail::ArgUse use, long long precision)
+{
+    if constexpr (isCString<D>)
+        return logdetail::textView(*static_cast<const D*>(value), use.limit == -2 ? precision : use.limit);
+    else
+        return stored<D>(value);
+}
+
 template <typename... D, size_t... I>
 void queueRecord(const FmtArgs& args, uint8_t level, std::index_sequence<I...>)
 {
     static constexpr logdetail::Site site {&replay<D...>};
+    if constexpr ((isCString<D> || ...))
+    {
+        if (args.kind() == Kind::Printf)
+        {
+            const auto uses = logdetail::printfArgUses<sizeof...(D)>(args.formatString());
+            // The value before each argument, the precision of a %.*s
+            const std::array<long long, sizeof...(D) + 1> before {0, integerOf<D>(args.value(I))...};
+            logdetail::recordFields<false>(site, args.formatString(), static_cast<uint8_t>(args.kind()), level,
+                                           storedBounded<D>(args.value(I), uses[I], before[I])...);
+            return;
+        }
+    }
     logdetail::recordFields<false>(site, args.formatString(), static_cast<uint8_t>(args.kind()), level,
                                    stored<D>(args.value(I))...);
 }
