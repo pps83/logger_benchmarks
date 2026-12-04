@@ -45,6 +45,7 @@ static void logLines(int lines)
 static void writeLines(int lines)
 {
   std::string line;
+  LogThreadText const thread(1234, "main");
   char text[64];
   for (int i = 0; i < lines; ++i)
   {
@@ -52,7 +53,7 @@ static void writeLines(int lines)
     line.assign(kLogPrefixSize, ' ');
     line.append(text, static_cast<size_t>(length));
     line += '\n';
-    writeLogLine(line, ticksToTime(timeTicks()), 1234, "main", false);
+    writeLogLine(line, timeMicro(), thread, false);
   }
   flushSyncLog();
 }

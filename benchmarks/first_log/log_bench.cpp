@@ -54,6 +54,7 @@ namespace
 const std::string gText(80, 'x');
 std::string gFormatted;
 std::string gLine;
+const LogThreadText gMainThread(1234, "main");
 char gBuffer[256];
 FILE* gPieceFile = nullptr;
 
@@ -139,7 +140,7 @@ void writeSync(int i)
     gLine.assign(kLogPrefixSize, ' ');
     gLine += gFormatted;
     gLine += '\n';
-    writeLogLine(gLine, ticksToTime(timeTicks()), 1234, "main", Flush);
+    writeLogLine(gLine, timeMicro(), gMainThread, Flush);
 }
 
 void fileWrite(int)

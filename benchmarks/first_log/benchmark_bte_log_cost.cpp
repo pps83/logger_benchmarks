@@ -29,6 +29,7 @@ struct std::formatter<Point> : std::formatter<int>
 static std::string const gText(80, 'x');
 static std::string gFormatted;
 static std::string gLine;
+static LogThreadText const gMainThread(1234, "main");
 static FILE* gPieceFile = nullptr;
 
 // Two literals in turn, so no LOG repeats the one before it
@@ -125,7 +126,7 @@ static void writeSync(int i)
   gLine.assign(kLogPrefixSize, ' ');
   gLine += gFormatted;
   gLine += '\n';
-  writeLogLine(gLine, ticksToTime(timeTicks()), 1234, "main", Flush);
+  writeLogLine(gLine, timeMicro(), gMainThread, Flush);
 }
 
 static void fileWrite(int)
