@@ -110,5 +110,10 @@ endif ()
 # bte's LOG as tools/sync_bte.py copies it, on the Quill fork in third_party/quill_bte
 add_subdirectory(bte EXCLUDE_FROM_ALL)
 include(benchmarks/call_site_latency/Bte.cmake)
+# Upstream Quill v13.0.0, to compare with v14.0.0 in quill/
+add_library(quill_v13 INTERFACE)
+target_include_directories(quill_v13 INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/quill_v13/include)
+target_link_libraries(quill_v13 INTERFACE Threads::Threads)
+include(benchmarks/call_site_latency/QuillV13.cmake)
 include(benchmarks/first_log/FirstLog.cmake)
 include(benchmarks/call_site_size/CallSiteSize.cmake)

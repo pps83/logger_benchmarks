@@ -1,6 +1,6 @@
 """Runs the first-LOG benchmarks, one process per measurement, and prints the results per logger and thread count.
 
-py run_first_log.py <bin dir> <out dir> [--runs 50] [--threads 1,2,4,8,16] [--loggers bte,quill_fork,quill,fmtlog]
+py run_first_log.py <bin dir> <out dir> [--runs 50] [--threads 1,2,4,8,16] [--loggers bte,quill_v13,quill,fmtlog]
     Each thread's first LOG in us (all threads' p50/p90/max, the median of each run's slowest) and the late thread's.
 py run_first_log.py <bin dir> <out dir> --end exit|abort|crash [--delays 0:2000:20] [--repeat 1] [--lines 0]
     Ends each process that many us after the signal, while the threads are in their first LOG or, with --lines, in
@@ -79,7 +79,7 @@ def measure(exe, cwd, threads, runs, timeout):
     return text
 
 
-LOG_FILES = {"bte": "log.txt", "quill": "first_log_quill.log", "quill_fork": "first_log_quill.log",
+LOG_FILES = {"bte": "log.txt", "quill": "first_log_quill.log", "quill_v13": "first_log_quill.log",
              "fmtlog": "first_log_fmtlog.log"}
 LOGGED_LINE = re.compile(r"Thread (\d+) line (\d+)")
 
@@ -132,7 +132,7 @@ def main():
     parser.add_argument("out_dir")
     parser.add_argument("--runs", type=int, default=50)
     parser.add_argument("--threads", default="1,2,4,8,16")
-    parser.add_argument("--loggers", default="bte,quill_fork,quill,fmtlog")
+    parser.add_argument("--loggers", default="bte,quill_v13,quill,fmtlog")
     parser.add_argument("--end", choices=["exit", "abort", "crash"])
     parser.add_argument("--delays", default="0:2000:20")
     parser.add_argument("--repeat", type=int, default=1)
