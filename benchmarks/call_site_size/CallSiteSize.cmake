@@ -1,5 +1,5 @@
-# The code of one log call of an int and an unsigned 64-bit number in each logger: `cmake --build <dir> --target
-# call_site_size` compiles each call site on its own and writes call_site_size.md, a table of its size, branches and calls
+# The code of the benchmarks' three log lines in each logger: `cmake --build <dir> --target call_site_size`
+# compiles each logger's calls on their own and writes call_site_size.md, a table of their size, branches and calls
 set(LB_CALL_SITE_SIZE ${CMAKE_CURRENT_LIST_DIR})
 
 if (MSVC)

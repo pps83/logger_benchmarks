@@ -70,6 +70,14 @@ void quill_benchmark(std::vector<int32_t> thread_count_array, size_t num_iterati
 
   auto log_func = [logger](uint64_t i, uint64_t j, double d)
   { LOG_INFO(logger, "Logging int: {}, int: {}, double: {}", i, j, d); };
+#elif defined(BENCH_INT_INT_LITERAL)
+  char const* benchmark_type = "[benchmark_type: int_int_literal]";
+
+  auto log_func = [logger](uint64_t i, uint64_t j, int)
+  {
+    LOG_INFO(logger, "Logging int: {}, int: {}, literal: {}", i, j,
+             "Lorem ipsum dolor sit amet, consectetur adipiscing elit");
+  };
 #elif defined(BENCH_INT_INT_LARGESTR)
   char const* benchmark_type = "[benchmark_type: int_int_largestr]";
 

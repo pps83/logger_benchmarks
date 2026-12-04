@@ -1,5 +1,5 @@
 # bte's LOG (bte/, on the Quill fork in third_party/quill_bte) without its repeat count, which no other logger has
-foreach (BENCH int_int_double int_int_largestr)
+foreach (BENCH int_int_double int_int_largestr int_int_literal)
     string(TOUPPER ${BENCH} BENCH_DEFINE)
     set(TARGET_NAME benchmark_bte_call_site_latency_${BENCH})
     add_executable(${TARGET_NAME} ${CMAKE_CURRENT_LIST_DIR}/benchmark_bte_call_site_latency.cpp)

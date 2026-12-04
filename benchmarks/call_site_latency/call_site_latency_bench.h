@@ -195,6 +195,8 @@ inline void run_log_benchmark(size_t num_iterations,
   #ifdef BENCH_INT_INT_DOUBLE
     // generate a double from i
     double const v = static_cast<double>(i) + (0.1 * static_cast<double>(i));
+  #elif defined(BENCH_INT_INT_LITERAL)
+    int const v = static_cast<int>(i);
   #elif defined(BENCH_INT_INT_LARGESTR)
     std::string v{"Lorem ipsum dolor sit amet, consectetur "};
     v += std::to_string(i);
