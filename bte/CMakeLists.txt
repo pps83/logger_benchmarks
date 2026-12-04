@@ -7,32 +7,41 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(THIRD_PARTY ${CMAKE_CURRENT_SOURCE_DIR}/../third_party)
 
-add_library(btelog STATIC
-    src/AsyncLog.cpp
-    src/date.cpp
-    src/DestructionManager.cpp
-    src/SyncLog.cpp
-    src/format.cpp
-    src/log.cpp
-    src/sysutil.cpp
-    src/time.cpp
-    src/time_tsc.cpp
-)
-if (WIN32)
-    target_sources(btelog PRIVATE src/GetProcAddr.cpp)
-    # As backtest-engine builds: without WIN32_LEAN_AND_MEAN, windows.h makes names such as `small` macros
-    target_compile_definitions(btelog PUBLIC NOMINMAX= WIN32_LEAN_AND_MEAN= _CRT_SECURE_NO_WARNINGS=
-                               _WIN32_WINNT=0x0A00 WINVER=0x0A00)
-endif()
-target_include_directories(btelog PUBLIC src ${THIRD_PARTY}/quill_bte/include ${THIRD_PARTY}/int128/include)
-if (MSVC)
-    target_compile_options(btelog PUBLIC /Zc:preprocessor /bigobj /utf-8)
-else()
-    target_compile_options(btelog PUBLIC -Wall)
-    target_compile_definitions(btelog PUBLIC _GNU_SOURCE)
-    find_package(Threads REQUIRED)
-    target_link_libraries(btelog PUBLIC Threads::Threads)
-endif()
+find_package(Threads REQUIRED)
+
+function(bte_log_library NAME)
+    add_library(${NAME} STATIC
+        src/AsyncLog.cpp
+        src/date.cpp
+        src/DestructionManager.cpp
+        src/SyncLog.cpp
+        src/format.cpp
+        src/log.cpp
+        src/sysutil.cpp
+        src/time.cpp
+        src/time_tsc.cpp
+    )
+    if (WIN32)
+        target_sources(${NAME} PRIVATE src/GetProcAddr.cpp)
+        # As backtest-engine builds: without WIN32_LEAN_AND_MEAN, windows.h makes names such as `small` macros
+        target_compile_definitions(${NAME} PUBLIC NOMINMAX= WIN32_LEAN_AND_MEAN= _CRT_SECURE_NO_WARNINGS=
+                                   _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+    endif()
+    target_include_directories(${NAME} PUBLIC src ${THIRD_PARTY}/quill_bte/include ${THIRD_PARTY}/int128/include)
+    if (MSVC)
+        target_compile_options(${NAME} PUBLIC /Zc:preprocessor /bigobj /utf-8)
+    else()
+        target_compile_options(${NAME} PUBLIC -Wall)
+        target_compile_definitions(${NAME} PUBLIC _GNU_SOURCE)
+        target_link_libraries(${NAME} PUBLIC Threads::Threads)
+    endif()
+endfunction()
+
+bte_log_library(btelog)
+# The benchmarks' logger: without counting repeated lines, which the other loggers do not do
+bte_log_library(btelog_no_repeat)
+target_compile_definitions(btelog_no_repeat PUBLIC DISABLE_LOG_REPEAT_CHECK)
+set_target_properties(btelog_no_repeat PROPERTIES EXCLUDE_FROM_ALL TRUE)
 
 set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
 add_subdirectory(${THIRD_PARTY}/googletest googletest EXCLUDE_FROM_ALL)
