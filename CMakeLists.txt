@@ -61,9 +61,9 @@ include(cmake/ThirdPartyDependencies.cmake)
 #---------------------------------------------------------------------------------------
 # Subdirectories
 #-------------------------------------------------------------------------------------------------------
-# Only quill and fmtlog (with fmt), for comparing them with backtest-engine's LOG (BTE_DIR) without the other loggers
+# Only quill and fmtlog (with fmt), for comparing them with bte's LOG without the other loggers
 option(LB_MINIMAL "Configure only fmt, quill and fmtlog" OFF)
-# backtest-engine's checkout and a CMake build of it (libcommon.a): adds its LOG and its quill fork to the benchmarks
+# backtest-engine's checkout and a CMake build of it (libcommon.a), for the side programs that need the engine's code
 set(BTE_DIR "" CACHE PATH "backtest-engine checkout")
 set(BTE_BUILD_DIR "" CACHE PATH "backtest-engine CMake build directory holding libcommon.a")
 # A machine with fewer than 6 cores: "BENCH_BACKEND_CPU=1;BENCH_ONE_THREAD"
@@ -107,5 +107,8 @@ if (LB_MINIMAL)
 else ()
     add_subdirectory(benchmarks)
 endif ()
+# bte's LOG as tools/sync_bte.py copies it, on the Quill fork in third_party/quill_bte
+add_subdirectory(bte EXCLUDE_FROM_ALL)
+include(benchmarks/call_site_latency/Bte.cmake)
 include(benchmarks/first_log/FirstLog.cmake)
 include(benchmarks/call_site_size/CallSiteSize.cmake)

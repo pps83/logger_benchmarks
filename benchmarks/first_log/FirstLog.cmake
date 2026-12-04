@@ -1,5 +1,5 @@
-# Each thread's first LOG, a process per measurement (run_first_log.py runs them): quill, fmtlog and, with BTE_DIR
-# set, backtest-engine's LOG and quill built against its fork
+# Each thread's first LOG, a process per measurement (run_first_log.py runs them): quill, fmtlog and bte's
+# LOG without its repeat count; with BTE_DIR set, the side programs that need backtest-engine's code too
 set(LB_FIRST_LOG ${CMAKE_CURRENT_LIST_DIR})
 
 add_executable(benchmark_quill_first_log ${LB_FIRST_LOG}/benchmark_quill_first_log.cpp)
@@ -10,20 +10,16 @@ if (TARGET fmtlog)
     target_link_libraries(benchmark_fmtlog_first_log PRIVATE fmtlog Threads::Threads)
 endif ()
 
+add_executable(benchmark_bte_first_log ${LB_FIRST_LOG}/benchmark_bte_first_log.cpp)
+target_compile_features(benchmark_bte_first_log PRIVATE cxx_std_23)
+target_link_libraries(benchmark_bte_first_log PRIVATE btelog_no_repeat)
+
 if (BTE_DIR)
     if (MSVC)
         set(BTE_FIRST_LOG_COMMON_LIB ${BTE_BUILD_DIR}/common.lib)
     else ()
         set(BTE_FIRST_LOG_COMMON_LIB ${BTE_BUILD_DIR}/libcommon.a)
     endif ()
-
-    add_executable(benchmark_bte_first_log ${LB_FIRST_LOG}/benchmark_bte_first_log.cpp)
-    target_compile_features(benchmark_bte_first_log PRIVATE cxx_std_23)
-    if (MSVC)
-        target_compile_options(benchmark_bte_first_log PRIVATE /Zc:preprocessor) # LOG's argument counting needs it
-    endif ()
-    target_include_directories(benchmark_bte_first_log PRIVATE ${BTE_DIR}/src)
-    target_link_libraries(benchmark_bte_first_log PRIVATE ${BTE_FIRST_LOG_COMMON_LIB} Threads::Threads ${CMAKE_DL_LIBS})
 
     add_executable(llog_after_end ${LB_FIRST_LOG}/llog_after_end.cpp)
     target_compile_features(llog_after_end PRIVATE cxx_std_23)
@@ -65,8 +61,4 @@ if (BTE_DIR)
     endif ()
     target_include_directories(log_bench PRIVATE ${BTE_DIR}/src)
     target_link_libraries(log_bench PRIVATE ${BTE_FIRST_LOG_COMMON_LIB} Threads::Threads ${CMAKE_DL_LIBS})
-
-    add_executable(benchmark_quill_fork_first_log ${LB_FIRST_LOG}/benchmark_quill_first_log.cpp)
-    target_include_directories(benchmark_quill_fork_first_log PRIVATE ${BTE_DIR}/ext/quill/include)
-    target_link_libraries(benchmark_quill_fork_first_log PRIVATE Threads::Threads)
 endif ()
