@@ -1,0 +1,55 @@
+# The code of one log call of an int and an unsigned 64-bit number in each logger: `cmake --build <dir> --target
+# call_site_size` compiles each call site on its own and writes call_site_size.md, a table of its size, branches and calls
+set(LB_CALL_SITE_SIZE ${CMAKE_CURRENT_LIST_DIR})
+
+if (MSVC)
+    # Visual Studio's LLVM tools, beside clang-cl or under VC/Tools for cl
+    get_filename_component(LB_COMPILER_DIR "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    find_program(LB_DISASSEMBLER llvm-objdump HINTS "${LB_COMPILER_DIR}" "${LB_COMPILER_DIR}/../../../../../Llvm/x64/bin"
+                 "${LB_COMPILER_DIR}/../../../../../Llvm/ARM64/bin")
+else ()
+    set(LB_DISASSEMBLER "${CMAKE_OBJDUMP}")
+endif ()
+
+set(LB_CALL_SITE_SIZE_OUT ${CMAKE_BINARY_DIR}/call_site_size.md)
+set(LB_CALL_SITE_SIZE_COMMANDS
+    COMMAND ${CMAKE_COMMAND} -E rm -f ${LB_CALL_SITE_SIZE_OUT})
+set(LB_CALL_SITE_SIZE_TARGETS "")
+
+# A logger's call site as an object library, given the logger's library after SOURCE for its include directories
+function(lb_call_site_size LOGGER SOURCE)
+    set(TARGET_NAME call_site_size_${LOGGER})
+    add_library(${TARGET_NAME} OBJECT EXCLUDE_FROM_ALL ${LB_CALL_SITE_SIZE}/${SOURCE})
+    target_link_libraries(${TARGET_NAME} PRIVATE ${ARGN})
+    list(APPEND LB_CALL_SITE_SIZE_COMMANDS COMMAND ${CMAKE_COMMAND} -DTOOL=${LB_DISASSEMBLER}
+         "-DOBJECT=$<TARGET_OBJECTS:${TARGET_NAME}>" -DLOGGER=${LOGGER} -DOUT=${LB_CALL_SITE_SIZE_OUT}
+         -P ${LB_CALL_SITE_SIZE}/MeasureCallSite.cmake)
+    list(APPEND LB_CALL_SITE_SIZE_TARGETS ${TARGET_NAME})
+    set(LB_CALL_SITE_SIZE_COMMANDS "${LB_CALL_SITE_SIZE_COMMANDS}" PARENT_SCOPE)
+    set(LB_CALL_SITE_SIZE_TARGETS "${LB_CALL_SITE_SIZE_TARGETS}" PARENT_SCOPE)
+endfunction()
+
+if (BTE_DIR)
+    lb_call_site_size(bte call_site_size_bte.cpp)
+    target_compile_features(call_site_size_bte PRIVATE cxx_std_23)
+    if (MSVC)
+        target_compile_options(call_site_size_bte PRIVATE /Zc:preprocessor) # LOG's argument counting needs it
+    endif ()
+    target_include_directories(call_site_size_bte PRIVATE ${BTE_DIR}/src)
+
+    lb_call_site_size(quill_fork call_site_size_quill.cpp)
+    target_include_directories(call_site_size_quill_fork PRIVATE ${BTE_DIR}/ext/quill/include)
+endif ()
+lb_call_site_size(quill call_site_size_quill.cpp quill)
+foreach (LOGGER fmtlog spdlog g3log)
+    if (TARGET ${LOGGER})
+        lb_call_site_size(${LOGGER} call_site_size_${LOGGER}.cpp ${LOGGER})
+    endif ()
+endforeach ()
+if (TARGET binlog)
+    lb_call_site_size(ms_binlog call_site_size_ms_binlog.cpp binlog)
+endif ()
+
+add_custom_target(call_site_size ${LB_CALL_SITE_SIZE_COMMANDS}
+                  COMMAND ${CMAKE_COMMAND} -E cat ${LB_CALL_SITE_SIZE_OUT} DEPENDS ${LB_CALL_SITE_SIZE_TARGETS}
+                  VERBATIM)
