@@ -77,6 +77,13 @@
       "skip_update": true
     },
     {
+      "name": "quill_v13",
+      "repo_url": "https://github.com/odygrd/quill.git",
+      "ref": "eb802a37c7d585840324886a3d8648c9c2159952",
+      "target_dir": "third_party/quill_v13",
+      "skip_update": true
+    },
+    {
       "name": "int128",
       "repo_url": "https://github.com/pps83/int128.git",
       "ref": "b86fd1b372bb5171b37dcdf33ecc3ff8985e0e5f",
