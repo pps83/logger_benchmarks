@@ -7,7 +7,10 @@
 #pragma once
 
 #include "quill/core/Attributes.h"
-#include <cstdint>
+#include "quill/core/ChronoTimeUtils.h"
+#ifndef QUILL_MODULE
+  #include <cstdint>
+#endif
 
 /**
  * This header exists so that code reachable from the lightweight
@@ -47,8 +50,10 @@ QUILL_NODISCARD constexpr unsigned long sleep_timeout_ms(uint64_t ns) noexcept
 
 /**
  * Mirrors std::this_thread::sleep_for(std::chrono::nanoseconds{ns}).
+ *
+ * On Windows, a positive request below 1 ms yields and checks a steady-clock deadline.
  */
-QUILL_ATTRIBUTE_HOT inline void sleep_for_ns(uint64_t ns) noexcept
+inline void sleep_for_ns(uint64_t ns) noexcept
 {
   if (ns == 0)
   {
@@ -56,6 +61,16 @@ QUILL_ATTRIBUTE_HOT inline void sleep_for_ns(uint64_t ns) noexcept
   }
 
 #if defined(_WIN32)
+  if (ns < 1'000'000ull)
+  {
+    uint64_t const deadline = get_steady_time_ns() + ns;
+    do
+    {
+      ::SwitchToThread();
+    } while (get_steady_time_ns() < deadline);
+    return;
+  }
+
   ::Sleep(sleep_timeout_ms(ns));
 #else
   struct timespec ts;
@@ -70,13 +85,39 @@ QUILL_ATTRIBUTE_HOT inline void sleep_for_ns(uint64_t ns) noexcept
 /**
  * Mirrors std::this_thread::yield().
  */
-QUILL_ATTRIBUTE_HOT inline void yield_thread() noexcept
+inline void yield_thread() noexcept
 {
 #if defined(_WIN32)
   ::SwitchToThread();
 #else
   ::sched_yield();
 #endif
+}
+
+/**
+ * Waits before checking again for work the backend usually completes within microseconds.
+ * Yields for the first attempts, then requests a sleep of `sleep_duration_ns`, or keeps yielding
+ * when it is zero. On Windows the sleep duration is rounded up to whole milliseconds before
+ * calling Sleep() so the waiting thread can give up its core.
+ */
+inline void backoff_wait(uint32_t& attempt, uint64_t sleep_duration_ns) noexcept
+{
+  constexpr uint32_t yields_before_sleeping{64};
+
+  if ((sleep_duration_ns == 0) || (attempt < yields_before_sleeping))
+  {
+    attempt += (attempt < yields_before_sleeping) ? 1u : 0u;
+    yield_thread();
+  }
+  else
+  {
+#if defined(_WIN32)
+    // Not sleep_for_ns(), which yields for a wait below 1 ms
+    ::Sleep(sleep_timeout_ms(sleep_duration_ns));
+#else
+    sleep_for_ns(sleep_duration_ns);
+#endif
+  }
 }
 } // namespace detail
 

@@ -2,8 +2,8 @@
   "dependencies": [
     {
       "name": "quill",
-      "repo_url": "https://github.com/NanKendrik/quill.git",
-      "ref": "39218c0d07eddfdc37acd0b765d5bc02d76defc7",
+      "repo_url": "https://github.com/odygrd/quill.git",
+      "ref": "004585ced4eed38c8353e96dabc8f16f47587925",
       "target_dir": "quill",
       "skip_update": true
     },
