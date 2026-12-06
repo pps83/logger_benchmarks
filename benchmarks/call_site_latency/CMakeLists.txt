@@ -57,6 +57,9 @@ add_call_site_latency_benchmark(timer_only DISABLED
 add_call_site_latency_benchmark(quill_unbounded DISABLED
   SOURCE benchmark_quill_call_site_latency.cpp LIBRARIES quill)
 
+add_call_site_latency_benchmark(quill_v13_unbounded DISABLED
+  SOURCE benchmark_quill_call_site_latency.cpp LIBRARIES quill_v13)
+
 add_call_site_latency_benchmark(quill_with_functions_unbounded DISABLED
   SOURCE benchmark_quill_with_functions_call_site_latency.cpp LIBRARIES quill)
 

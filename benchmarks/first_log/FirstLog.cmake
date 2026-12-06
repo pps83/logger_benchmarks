@@ -1,9 +1,11 @@
-# Each thread's first LOG, a process per measurement (run_first_log.py runs them): quill, fmtlog and bte's
+# Each thread's first LOG, a process per measurement (run_first_log.py runs them): Quill and Quill v13, fmtlog and bte's
 # LOG without its repeat count; with BTE_DIR set, the side programs that need backtest-engine's code too
 set(LB_FIRST_LOG ${CMAKE_CURRENT_LIST_DIR})
 
 add_executable(benchmark_quill_first_log ${LB_FIRST_LOG}/benchmark_quill_first_log.cpp)
 target_link_libraries(benchmark_quill_first_log PRIVATE quill)
+add_executable(benchmark_quill_v13_first_log ${LB_FIRST_LOG}/benchmark_quill_first_log.cpp)
+target_link_libraries(benchmark_quill_v13_first_log PRIVATE quill_v13)
 
 if (TARGET fmtlog)
     add_executable(benchmark_fmtlog_first_log ${LB_FIRST_LOG}/benchmark_fmtlog_first_log.cpp)

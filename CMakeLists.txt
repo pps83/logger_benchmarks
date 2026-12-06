@@ -78,6 +78,10 @@ logger_benchmarks_add_boost_log()
 
 # bte's LOG as tools/sync_bte.py copies it, on the Quill fork in third_party/quill_bte
 add_subdirectory(bte EXCLUDE_FROM_ALL)
+# Upstream Quill v13.0.0, to compare with the newer Quill in quill/
+add_library(quill_v13 INTERFACE)
+target_include_directories(quill_v13 INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/quill_v13/include)
+target_link_libraries(quill_v13 INTERFACE Threads::Threads)
 
 add_subdirectory(benchmarks)
 include(benchmarks/first_log/FirstLog.cmake)
