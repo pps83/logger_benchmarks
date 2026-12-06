@@ -4,6 +4,84 @@ Performance benchmarks for various C++ logging libraries.
 
 All repo helper scripts live under `tools/`.
 
+## bte
+
+bte is backtest-engine's `LOG` (`bte/` is a copy made by `tools/sync_bte.py`). It is built on a modified Quill
+(`third_party/quill_bte`, pps83/quill, based on upstream v14.0.0): it keeps Quill's backend thread and queues and
+replaces Quill's front end.
+- A LOG's code is generated inline at the call site and writes the record straight into the thread's queue. Numbers
+  and string literals cost no call; a literal is stored as its address, with no copy and no length taken.
+  backtest-engine's tests check the disassembly of the Release builds for that.
+- Text that is not a literal (a `std::string`) costs one call: the call site passes its pointer and size to one
+  shared function that copies it. This keeps the call site small; Quill copies the text inline.
+- The call site is optimized for size (the last table below).
+- bte counts a line equal to its thread's previous one instead of writing it again. No other logger here does that,
+  so the benchmarks build bte without it (`DISABLE_LOG_REPEAT_CHECK`).
+
+The fork adds to Quill what bte needs: compact records, raw TSC timestamps, a hook run as the backend thread starts,
+and a faster first log (queue memory from VirtualAlloc on Windows, its pages faulted in by the backend thread).
+
+## Results: Windows, MSVC
+
+Measured 2026-12-06 on a Windows 11 laptop with 8 logical processors, MSVC 14.52, Release. Quill is upstream and
+unmodified: master ce2bb8e, newer than the v14.0.0 release (`quill/`), and v13.0.0 (`third_party/quill_v13`), both
+with their default options, and master again with the options its author recommends for the fastest call site: the TSC
+clock as the frontend's `clock_type` and no immediate flush check. Every program uses the static runtime (/MT), and
+Boost.Log is Boost 1.91 built by b2 (`Boost_DIR`). One run of each program.
+
+The benchmarks log three lines. The first two are upstream's; the third has a string literal, which upstream does not
+measure:
+- int, int, double: `"Logging int: {}, int: {}, double: {}", i, j, d`
+- int, int, std::string: `"Logging int: {}, int: {}, string: {}", i, j, s`, where `s` is a 41 or 42 character
+  `std::string`
+- int, int, literal: `"Logging int: {}, int: {}, literal: {}", i, j, "Lorem ipsum dolor sit amet, consectetur
+  adipiscing elit"`
+
+`i` and `j` change on every call, so no line equals the one before it.
+
+Caller thread latency (`benchmarks/call_site_latency`, the `burst` scenario): each sample is the mean of 20
+back-to-back calls of a thread, every 2 to 2.2 ms. Each cell: p50 / p99 in ns, with 1 thread, then with 4 threads.
+Upstream's Boost.Log program has no literal line.
+
+| Logger | int, int, double | int, int, std::string | int, int, literal |
+|---|---|---|---|
+| bte | 13 / 63 · 13 / 48 | 33 / 83 · 32 / 70 | 13 / 45 · 12 / 36 |
+| Quill master | 15 / 43 · 15 / 41 | 35 / 64 · 35 / 59 | 98 / 123 · 54 / 112 |
+| Quill master, TSC clock type | 14 / 43 · 14 / 38 | 34 / 74 · 34 / 69 | 98 / 119 · 55 / 110 |
+| Quill v13.0.0 | 15 / 42 · 18 / 39 | 34 / 70 · 35 / 64 | 96 / 118 · 59 / 109 |
+| Boost.Log | 2332 / 5617 · 4904 / 105413 | 1806 / 4150 · 3360 / 103664 | - |
+| fmtlog | 17 / 52 · 22 / 44 | 38 / 85 · 36 / 74 | 27 / 54 · 27 / 56 |
+| MS BinLog | 58 / 170 · 58 / 135 | 68 / 140 · 76 / 137 | 63 / 121 · 65 / 114 |
+| spdlog | 439 / 1051 · 939 / 2448 | 370 / 854 · 928 / 2514 | 406 / 805 · 995 / 2493 |
+| g3log | 2441 / 4767 · 6189 / 106626 | 1743 / 3827 · 4652 / 104107 | 1719 / 3829 · 4936 / 104627 |
+
+A thread's first log call in microseconds (`benchmarks/first_log`): the call sets up the thread's queue. 50 processes
+for each column; the median over all threads. Quill v13.0.0's start sleeps 100 us in a loop until its backend
+thread runs; on Windows such a sleep lasts until the next timer tick, up to 15.6 ms.
+
+| Logger | 1 thread | 4 threads | 16 threads | A later thread's first log |
+|---|---|---|---|---|
+| bte | 133.3 | 79.5 | 324.8 | 18.5 |
+| Quill master | 2134.2 | 2211.8 | 4346.7 | 142.9 |
+| Quill v13.0.0 | 8844.0 | 9058.4 | 10947.2 | 198.7 |
+| fmtlog | 824.0 | 980.0 | 1545.1 | 479.1 |
+
+Code size of a call site (`benchmarks/call_site_size`, the `call_site_size` target): each line in a function of its
+own, compiled for Release with no security cookie, stack protector or control-flow guard. Each cell: bytes / conditional
+branches / functions it can call, each counted once. bte's one call is taken only when the queue has no room (and, for
+the `std::string`, the copy); spdlog formats the line on the calling thread, in the function it calls.
+
+| Logger | int, int, double | int, int, std::string | int, int, literal |
+|---|---|---|---|
+| bte | 151 / 1 / 1 | 61 / 1 / 1 | 164 / 1 / 1 |
+| Quill master | 296 / 6 / 2 | 462 / 9 / 4 | 730 / 13 / 9 |
+| Quill master, TSC clock type | 265 / 4 / 1 | 440 / 7 / 3 | 664 / 11 / 8 |
+| Quill v13.0.0 | 457 / 12 / 2 | 530 / 14 / 3 | 799 / 18 / 8 |
+| fmtlog | 191 / 3 / 2 | 215 / 4 / 3 | 205 / 3 / 2 |
+| MS BinLog | 1906 / 16 / 18 | 1998 / 18 / 19 | 2017 / 16 / 18 |
+| spdlog | 125 / 0 / 1 | 115 / 0 / 1 | 122 / 0 / 1 |
+| g3log | 241 / 1 / 6 | 225 / 2 / 6 | 225 / 1 / 5 |
+
 ## Quick Start
 
 Restore the pinned dependencies:
