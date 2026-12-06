@@ -14,6 +14,10 @@
 using frontend_t = quill::FrontendImpl<CustomFrontendOptions>;
 using logger_t = quill::LoggerImpl<CustomFrontendOptions>;
 
+#ifdef QUILL_BENCH_TSC_CLOCK
+static TscClock tsc_clock;
+#endif
+
 void quill_benchmark(std::vector<int32_t> thread_count_array, size_t num_iterations_per_thread)
 {
   std::remove("benchmark_quill_unbounded_call_site_latency.log");
@@ -44,7 +48,11 @@ void quill_benchmark(std::vector<int32_t> thread_count_array, size_t num_iterati
     frontend_t::create_or_get_logger("root", std::move(file_sink),
     quill::PatternFormatterOptions{"%(time) [%(thread_id)] %(short_source_location:<28) "
                                    "LOG_%(log_level:<9) %(logger:<12) %(message)",
-                                   "%H:%M:%S.%Qns", quill::Timezone::GmtTime, false});
+                                   "%H:%M:%S.%Qns", quill::Timezone::GmtTime, false}
+#ifdef QUILL_BENCH_TSC_CLOCK
+    , quill::ClockSource::custom(tsc_clock)
+#endif
+    );
 
   // Measure enabled logging regardless of the application environment.
   logger->set_log_level(quill::LogLevel::Info);

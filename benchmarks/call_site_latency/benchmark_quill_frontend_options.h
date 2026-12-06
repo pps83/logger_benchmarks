@@ -2,10 +2,28 @@
 
 #include "quill/core/FrontendOptions.h"
 
+#ifdef QUILL_BENCH_TSC_CLOCK
+  #include "quill/UserClockSource.h"
+  #include "quill/core/Rdtsc.h"
+
+// The TSC clock as the frontend's clock_type: the call site reads the counter with no clock dispatch
+struct TscClock final : quill::UserClockSource
+{
+  uint64_t now() const noexcept override { return quill::detail::rdtsc(); }
+  quill::TimestampType timestamp_type() const noexcept override { return quill::TimestampType::TscTicks; }
+};
+#endif
+
 // Every option not set here keeps Quill's default, including the queue capacity of the default
 // unbounded queue and the immediate flush check
 struct CustomFrontendOptions : quill::FrontendOptions
 {
+#ifdef QUILL_BENCH_TSC_CLOCK
+  // The fastest call site Quill offers, which its author recommends for it
+  using clock_type = TscClock;
+  static constexpr bool enable_immediate_flush = false;
+#endif
+
 #ifdef QUILL_USE_BOUNDED_DROPPING_QUEUE
   static constexpr quill::QueueType queue_type = quill::QueueType::BoundedDropping;
 
