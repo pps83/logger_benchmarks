@@ -11,14 +11,28 @@ from collections import defaultdict
 from pathlib import Path
 
 QUILL_MACRO_FREE_MODE = "Quill - Macro Free Mode"
+QUILL_TSC_CLOCK = "Quill - Unbounded, TSC clock"
+BTE_URL = "https://github.com/pps83/logger_benchmarks/tree/master/bte"
 
 LATENCY_LOGGER_MAP = {
     "Timer only": {
         "name": "Timer only (no logging)",
         "url": "https://github.com/odygrd/logger_benchmarks/blob/master/benchmarks/call_site_latency/benchmark_timer_only_call_site_latency.cpp",
     },
+    "bte LOG": {
+        "name": "bte",
+        "url": BTE_URL,
+    },
+    "bte LOG, repeats counted": {
+        "name": "bte, repeated line counted",
+        "url": BTE_URL,
+    },
     "Quill - Unbounded": {
         "name": "Quill Unbounded Queue",
+        "url": "https://github.com/odygrd/quill",
+    },
+    QUILL_TSC_CLOCK: {
+        "name": "Quill Unbounded Queue, TSC clock type",
         "url": "https://github.com/odygrd/quill",
     },
     "Quill - Bounded": {
@@ -145,8 +159,10 @@ LATENCY_SECTION_METADATA = {
         "title": "Logging Numbers",
         "loggers": {
             "Timer only",
+            "bte LOG",
             "Quill - Bounded",
             "Quill - Unbounded",
+            QUILL_TSC_CLOCK,
             QUILL_MACRO_FREE_MODE,
             "fmtlog",
             "PlatformLab NanoLog",
@@ -165,8 +181,10 @@ LATENCY_SECTION_METADATA = {
         "title": "Logging Large Strings",
         "loggers": {
             "Timer only",
+            "bte LOG",
             "Quill - Bounded",
             "Quill - Unbounded",
+            QUILL_TSC_CLOCK,
             QUILL_MACRO_FREE_MODE,
             "fmtlog",
             "PlatformLab NanoLog",
@@ -176,6 +194,33 @@ LATENCY_SECTION_METADATA = {
             "Bqlog",
             "bqlog",
             "Iyengar NanoLog",
+            "Spdlog",
+            "G3Log",
+            "Boost.Log",
+        },
+    },
+    "int_int_literal": {
+        "title": "Logging a String Literal",
+        "loggers": {
+            "bte LOG",
+            "Quill - Unbounded",
+            QUILL_TSC_CLOCK,
+            "fmtlog",
+            "Ms binLog",
+            "Spdlog",
+            "G3Log",
+            "Boost.Log",
+        },
+    },
+    "int_int_largestr_repeated": {
+        "title": "Logging the Same Line Again",
+        "loggers": {
+            "bte LOG, repeats counted",
+            "bte LOG",
+            "Quill - Unbounded",
+            QUILL_TSC_CLOCK,
+            "fmtlog",
+            "Ms binLog",
             "Spdlog",
             "G3Log",
             "Boost.Log",
@@ -234,7 +279,8 @@ DISABLED_SCENARIOS = {
 # it is the cost of the argument, not the measurement floor
 ARGUMENT_ONLY_NAME = "Argument only (no logging)"
 
-PAYLOADS = ("int_int_double", "int_int_largestr", "vector_largestr", "multi_str")
+PAYLOADS = ("int_int_double", "int_int_largestr", "int_int_literal", "int_int_largestr_repeated", "vector_largestr",
+            "multi_str")
 PERCENTILES = ("p50", "p75", "p90", "p95", "p99", "p999")
 
 
@@ -273,6 +319,10 @@ def payload_of(name: str) -> str:
         return "multi_str"
     if "vector_largestr" in name:
         return "vector_largestr"
+    if "largestr_repeated" in name:
+        return "int_int_largestr_repeated"
+    if "literal" in name:
+        return "int_int_literal"
     if "largestr" in name:
         return "int_int_largestr"
     return "int_int_double"
@@ -300,6 +350,8 @@ def parse_latency_bench(bench_path: str, content: str) -> list[dict]:
         if logger == "Quill":
             if "with_functions" in name:
                 logger_key = QUILL_MACRO_FREE_MODE
+            elif "quill_tsc_clock_unbounded" in name:
+                logger_key = QUILL_TSC_CLOCK
             elif "quill_unbounded" in name:
                 logger_key = "Quill - Unbounded"
             elif "quill_bounded" in name:
