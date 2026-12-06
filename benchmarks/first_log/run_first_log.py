@@ -1,7 +1,8 @@
 """Runs the first-LOG benchmarks, one process per measurement, and prints the results per logger and thread count.
 
 py run_first_log.py <bin dir> <out dir> [--runs 50] [--threads 1,2,4,8,16] [--loggers bte,quill_v13,quill,fmtlog]
-    Each thread's first LOG in us (all threads' p50/p90/max, the median of each run's slowest) and the late thread's.
+    Each thread's first LOG in us (all threads' p50 to p99 and max, the median of each run's slowest) and the
+    late thread's.
 py run_first_log.py <bin dir> <out dir> --end exit|abort|crash [--delays 0:2000:20] [--repeat 1] [--lines 0]
     Ends each process that many us after the signal, while the threads are in their first LOG or, with --lines, in
     the lines each logs after it; counts exit codes and hangs, and runs whose log skips or repeats a thread's line.
@@ -22,6 +23,12 @@ import time
 def percentile(values, fraction):
     ordered = sorted(values)
     return ordered[min(len(ordered) - 1, max(0, int(len(ordered) * fraction + 0.5) - 1))]
+
+
+def percentiles(values):
+    """p50, p75, p90, p95, p99 and max of nanoseconds, in us"""
+    text = " ".join(f"p{round(f * 100)} {percentile(values, f) / 1000:.1f}" for f in (0.5, 0.75, 0.9, 0.95, 0.99))
+    return f"{text} max {max(values) / 1000:.1f}"
 
 
 def parse_line(stderr):
@@ -70,10 +77,8 @@ def measure(exe, cwd, threads, runs, timeout):
         lates.append(late)
     if not firsts:
         return "no results, " + ", ".join(f"{name} x{count}" for name, count in failures.items())
-    us = lambda ns: f"{ns / 1000:.1f}"
-    text = (f"first LOG us p50 {us(percentile(firsts, 0.5))} p90 {us(percentile(firsts, 0.9))} max {us(max(firsts))}, "
-            f"slowest per run p50 {us(statistics.median(slowest))}, "
-            f"late p50 {us(percentile(lates, 0.5))} max {us(max(lates))}")
+    text = (f"first LOG us {percentiles(firsts)}, slowest per run p50 {statistics.median(slowest) / 1000:.1f}, "
+            f"late {percentiles(lates)}")
     if failures:
         text += ", failed: " + ", ".join(f"{name} x{count}" for name, count in failures.items())
     return text
