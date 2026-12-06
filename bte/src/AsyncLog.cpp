@@ -558,6 +558,9 @@ FIRST_LOG_CODE INLINE_ALL_CALLS static quill::detail::ThreadContext* localThread
     options.initial_queue_capacity = gQueueCapacity;
     options.unbounded_queue_max_capacity = gQueueMaxCapacity;
     options.prefault_queue = false; // the thread's first LOG touches only the pages it writes
+    // The logger thread faults the rest of the queue in, so the queue is placed in this thread's node by name
+    static_assert(kNoNumaNode == quill::detail::no_numa_node);
+    options.numa_node = gNumaNodeCount > 1 ? currentNumaNode() : kNoNumaNode;
     INLINE_CALLS return quill::detail::get_scoped_thread_context_impl(options);
 }
 

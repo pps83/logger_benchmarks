@@ -45,6 +45,61 @@ FIRST_LOG_CODE unsigned currentThreadId()
 #endif
 }
 
+#if defined(_WIN32)
+static unsigned numaNodeCount()
+{
+    ULONG highestNode = 0;
+    return GetNumaHighestNodeNumber(&highestNode) ? highestNode + 1 : 1;
+}
+#elif defined(__linux__)
+static unsigned numaNodeCount()
+{
+    // A list of nodes and ranges: "0", "0-1", "0,2-3"
+    char online[256] = {};
+    FILE* file = fopen("/sys/devices/system/node/online", "r");
+    if (!file)
+        return 1;
+    const bool read = fgets(online, sizeof(online), file) != nullptr;
+    fclose(file);
+    if (!read)
+        return 1;
+    unsigned count = 0;
+    for (char* at = online; *at >= '0' && *at <= '9';)
+    {
+        const unsigned long first = strtoul(at, &at, 10);
+        const unsigned long last = *at == '-' ? strtoul(at + 1, &at, 10) : first;
+        count += static_cast<unsigned>(last - first + 1);
+        if (*at == ',')
+            ++at;
+    }
+    return count != 0 ? count : 1;
+}
+#else
+static unsigned numaNodeCount()
+{
+    return 1;
+}
+#endif
+
+// Read at the process start: the query takes long enough to show in a thread's first LOG
+const unsigned gNumaNodeCount = numaNodeCount();
+
+FIRST_LOG_CODE unsigned currentNumaNode()
+{
+#if defined(_WIN32)
+    PROCESSOR_NUMBER processor;
+    GetCurrentProcessorNumberEx(&processor);
+    USHORT node = 0;
+    return GetNumaProcessorNodeEx(&processor, &node) ? node : kNoNumaNode;
+#elif defined(__linux__)
+    unsigned cpu = 0;
+    unsigned node = 0;
+    return syscall(SYS_getcpu, &cpu, &node, nullptr) == 0 ? node : kNoNumaNode;
+#else
+    return kNoNumaNode;
+#endif
+}
+
 #if defined(_WIN32) || defined(__CYGWIN__)
 bool debuggerPresent()
 {
