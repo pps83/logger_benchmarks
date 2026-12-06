@@ -48,6 +48,12 @@ void fmtlog_benchmark(std::vector<int32_t> thread_count_array, size_t num_iterat
 #elif defined(BENCH_INT_INT_DOUBLE)
   auto log_func = [](uint64_t i, uint64_t j, double d)
   { FMTLOG(fmtlog::INF, "Logging int: {}, int: {}, double: {}", i, j, d); };
+#elif defined(BENCH_INT_INT_LITERAL)
+  auto log_func = [](uint64_t i, uint64_t j, double)
+  {
+    FMTLOG(fmtlog::INF, "Logging int: {}, int: {}, literal: {}", i, j,
+           "Lorem ipsum dolor sit amet, consectetur adipiscing elit");
+  };
 #elif defined(BENCH_INT_INT_LARGESTR)
   auto log_func = [](uint64_t i, uint64_t j, std::string const& s)
   { FMTLOG(fmtlog::INF, "Logging int: {}, int: {}, string: {}", i, j, s); };

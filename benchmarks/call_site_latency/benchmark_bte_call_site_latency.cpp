@@ -59,11 +59,14 @@ void bte_benchmark(std::vector<int32_t> thread_count_array, size_t num_iteration
 #ifdef BENCH_INT_INT_DOUBLE
   auto log_func = [](uint64_t i, uint64_t j, double d)
   { LOG("Logging int: {}, int: {}, double: {}", i, j, d); };
+#elif defined(BENCH_INT_INT_LITERAL)
+  auto log_func = [](uint64_t i, uint64_t j, double)
+  { LOG("Logging int: {}, int: {}, literal: {}", i, j, "Lorem ipsum dolor sit amet, consectetur adipiscing elit"); };
 #elif defined(BENCH_INT_INT_LARGESTR)
   auto log_func = [](uint64_t i, uint64_t j, std::string const& s)
   { LOG("Logging int: {}, int: {}, string: {}", i, j, s); };
 #else
-  static_assert(false, "define BENCH_INT_INT_DOUBLE or BENCH_INT_INT_LARGESTR");
+  static_assert(false, "define BENCH_INT_INT_DOUBLE, BENCH_INT_INT_LITERAL or BENCH_INT_INT_LARGESTR");
 #endif
 
   auto on_start = []()

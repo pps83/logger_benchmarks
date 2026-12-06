@@ -122,7 +122,22 @@ add_call_site_latency_benchmark(bqlog DISABLED
 add_call_site_latency_benchmark(boost_log DISABLED
   SOURCE benchmark_boost_log_call_site_latency.cpp LIBRARIES boost_log Threads::Threads)
 
+# Upstream's int_int_double line with a string literal in place of the double, in the loggers the README compares
+add_call_site_latency_benchmark(quill_unbounded
+  SOURCE benchmark_quill_call_site_latency.cpp LIBRARIES quill PAYLOADS int_int_literal)
+add_call_site_latency_benchmark(quill_v13_unbounded
+  SOURCE benchmark_quill_call_site_latency.cpp LIBRARIES quill_v13 PAYLOADS int_int_literal)
+add_call_site_latency_benchmark(fmtlog
+  SOURCE benchmark_fmtlog_call_site_latency.cpp LIBRARIES fmtlog Threads::Threads PAYLOADS int_int_literal)
+add_call_site_latency_benchmark(spdlog
+  SOURCE benchmark_spdlog_call_site_latency.cpp LIBRARIES spdlog Threads::Threads PAYLOADS int_int_literal)
+add_call_site_latency_benchmark(ms_binlog
+  SOURCE benchmark_ms_binlog_call_site_latency.cpp LIBRARIES binlog Threads::Threads PAYLOADS int_int_literal)
+add_call_site_latency_benchmark(g3log
+  SOURCE benchmark_g3log_call_site_latency.cpp LIBRARIES g3log PAYLOADS int_int_literal)
+
 # bte's LOG (bte/, on the Quill fork in third_party/quill_bte) without its repeat count, which no other logger has;
 # it has no log levels and no std::vector support
 add_call_site_latency_benchmark(bte
-  SOURCE benchmark_bte_call_site_latency.cpp LIBRARIES btelog_no_repeat PAYLOADS int_int_double int_int_largestr)
+  SOURCE benchmark_bte_call_site_latency.cpp LIBRARIES btelog_no_repeat
+  PAYLOADS int_int_double int_int_largestr int_int_literal)

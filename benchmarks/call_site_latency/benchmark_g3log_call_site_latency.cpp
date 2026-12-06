@@ -27,6 +27,12 @@ void g3log_benchmark(std::vector<int32_t> thread_count_array, size_t num_iterati
   auto log_func = [](uint64_t i, uint64_t j, double d) {
     LOG(INFO) << "Logging int: " << i << ", int: " << j << ", double: " << d;
   };
+#elif defined(BENCH_INT_INT_LITERAL)
+  auto log_func = [](uint64_t i, uint64_t j, double)
+  {
+    LOG(INFO) << "Logging int: " << i << ", int: " << j << ", literal: "
+              << "Lorem ipsum dolor sit amet, consectetur adipiscing elit";
+  };
 #elif defined(BENCH_INT_INT_LARGESTR)
     auto log_func = [](uint64_t i, uint64_t j, std::string const& s) {
     LOG(INFO) << "Logging int: " << i << ", int: " << j << ", string: " << s;
