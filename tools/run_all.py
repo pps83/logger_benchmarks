@@ -167,6 +167,8 @@ def expected_lines(output: str) -> tuple[int, str]:
 def delivery_check(output: str, written: list[Path]) -> list[str]:
     if "Scenario: disabled" in output:
         return ["delivery: not checked, disabled statements write nothing"]
+    if "repeats counted" in output:
+        return ["delivery: not checked, a repeated line is counted, not written again"]
 
     expected, relation = expected_lines(output)
     report = []

@@ -9,6 +9,12 @@
   #include <tlhelp32.h>
 #endif
 
+#ifdef DISABLE_LOG_REPEAT_CHECK
+  #define BTE_LOGGER_NAME "bte LOG"
+#else
+  #define BTE_LOGGER_NAME "bte LOG, repeats counted"
+#endif
+
 // backtest-engine's LOG: its logger thread writes every line to a file
 static FILE* gLogFile = nullptr;
 
@@ -79,8 +85,8 @@ void bte_benchmark(std::vector<int32_t> thread_count_array, size_t num_iteration
 
   for (auto thread_count : thread_count_array)
   {
-    run_benchmark("Logger: bte LOG - Benchmark: Caller Thread Latency", thread_count, num_iterations_per_thread,
-                  MESSAGES_PER_ITERATION, on_start, log_func, on_exit);
+    run_benchmark("Logger: " BTE_LOGGER_NAME " - Benchmark: Caller Thread Latency", thread_count,
+                  num_iterations_per_thread, MESSAGES_PER_ITERATION, on_start, log_func, on_exit);
   }
 
   LOG();

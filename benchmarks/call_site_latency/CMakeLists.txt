@@ -146,3 +146,24 @@ add_call_site_latency_benchmark(g3log
 add_call_site_latency_benchmark(bte
   SOURCE benchmark_bte_call_site_latency.cpp LIBRARIES btelog_no_repeat
   PAYLOADS int_int_double int_int_largestr int_int_literal)
+
+# The same line on every call, in the loggers the README compares; bte also with its repeat count, which writes a
+# repeated line once and then counts it
+set(BENCH_REPEATED PAYLOADS int_int_largestr_repeated SCENARIOS burst)
+add_call_site_latency_benchmark(bte_repeat_count
+  SOURCE benchmark_bte_call_site_latency.cpp LIBRARIES btelog ${BENCH_REPEATED})
+add_call_site_latency_benchmark(bte
+  SOURCE benchmark_bte_call_site_latency.cpp LIBRARIES btelog_no_repeat ${BENCH_REPEATED})
+add_call_site_latency_benchmark(quill_unbounded
+  SOURCE benchmark_quill_call_site_latency.cpp LIBRARIES quill ${BENCH_REPEATED})
+add_call_site_latency_benchmark(quill_tsc_clock_unbounded
+  SOURCE benchmark_quill_call_site_latency.cpp LIBRARIES quill DEFINITIONS QUILL_BENCH_TSC_CLOCK ${BENCH_REPEATED})
+add_call_site_latency_benchmark(fmtlog
+  SOURCE benchmark_fmtlog_call_site_latency.cpp LIBRARIES fmtlog Threads::Threads ${BENCH_REPEATED})
+add_call_site_latency_benchmark(spdlog
+  SOURCE benchmark_spdlog_call_site_latency.cpp LIBRARIES spdlog Threads::Threads ${BENCH_REPEATED})
+add_call_site_latency_benchmark(ms_binlog
+  SOURCE benchmark_ms_binlog_call_site_latency.cpp LIBRARIES binlog Threads::Threads ${BENCH_REPEATED})
+add_call_site_latency_benchmark(g3log SOURCE benchmark_g3log_call_site_latency.cpp LIBRARIES g3log ${BENCH_REPEATED})
+add_call_site_latency_benchmark(boost_log
+  SOURCE benchmark_boost_log_call_site_latency.cpp LIBRARIES boost_log Threads::Threads ${BENCH_REPEATED})

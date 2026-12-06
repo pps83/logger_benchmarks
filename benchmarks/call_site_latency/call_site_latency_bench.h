@@ -1,5 +1,11 @@
 #pragma once
 
+// The int_int_largestr line with the same i, j and string on every call
+#if defined(BENCH_INT_INT_LARGESTR_REPEATED)
+  #define BENCH_INT_INT_LARGESTR
+  #define BENCH_REPEATED_LINE
+#endif
+
 #include "call_site_latency_bench_common.h"
 #include <algorithm>
 #include <atomic>
@@ -417,7 +423,9 @@ inline std::vector<bench_payload_t> make_payloads([[maybe_unused]] size_t thread
     payloads.push_back(std::move(v));
 #elif defined(BENCH_INT_INT_LARGESTR)
     std::string v{"Lorem ipsum dolor sit amet, consectetur "};
+#ifndef BENCH_REPEATED_LINE
     v += std::to_string(i);
+#endif
     payloads.push_back(std::move(v));
 #elif defined(BENCH_MULTI_STR)
     BenchMultiStr ev;
@@ -519,7 +527,11 @@ BENCH_NOINLINE uint64_t bench_timed_calls(TLogFunc const& log_func, size_t i, be
   uint64_t volatile start = serialized_rdtsc();
   for (size_t j = 0; j < CallsPerSample; ++j)
   {
+#ifdef BENCH_REPEATED_LINE
+    log_func(0, 0, v);
+#else
     log_func(i, j, v);
+#endif
     // Emits no instruction, and every scenario makes it after every call
     bench_compiler_barrier();
   }
