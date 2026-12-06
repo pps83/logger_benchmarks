@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace quill;
@@ -46,7 +47,11 @@ TEST_CASE("simple_setup_from_backend_notifier")
 
   Backend::start(backend_options);
 #if !defined(QUILL_NO_EXCEPTIONS) && (defined(__linux__) || defined(_WIN32))
-  REQUIRE(notifier_returned.load());
+  // start() does not wait for the backend thread, which reports the affinity error when it runs
+  while (!notifier_returned.load())
+  {
+    std::this_thread::yield();
+  }
 #endif
 
   Logger* logger = simple_logger(filename);

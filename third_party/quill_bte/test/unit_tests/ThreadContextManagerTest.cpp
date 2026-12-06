@@ -198,6 +198,37 @@ TEST_CASE("pooled_thread_context_is_reused_by_the_next_thread")
   REQUIRE_FALSE(manager.has_invalid_thread_context());
 }
 
+/***/
+void take_thread_context_of_node(ThreadContext** thread_context, uint32_t numa_node)
+{
+  FrontendOptionsValues options = FrontendOptionsValues::of<FrontendOptions>();
+  options.numa_node = numa_node;
+  *thread_context = get_scoped_thread_context_impl(options);
+}
+
+/***/
+TEST_CASE("pooled_thread_context_is_reused_only_by_a_thread_of_its_numa_node")
+{
+  auto& manager = ThreadContextManager::instance();
+
+  ThreadContext* node_zero{nullptr};
+  std::thread{take_thread_context_of_node, &node_zero, 0u}.join();
+  REQUIRE_EQ(node_zero->numa_node(), 0u);
+  manager.remove_shared_invalidated_thread_context(node_zero, 1);
+
+  ThreadContext* no_node{nullptr};
+  std::thread{take_thread_context_of_node, &no_node, no_numa_node}.join();
+  REQUIRE_NE(no_node, node_zero);
+  REQUIRE_EQ(no_node->numa_node(), no_numa_node);
+  manager.remove_shared_invalidated_thread_context(no_node);
+
+  ThreadContext* node_zero_again{nullptr};
+  std::thread{take_thread_context_of_node, &node_zero_again, 0u}.join();
+  REQUIRE_EQ(node_zero_again, node_zero);
+  manager.remove_shared_invalidated_thread_context(node_zero_again);
+  REQUIRE_FALSE(manager.has_invalid_thread_context());
+}
+
 TEST_CASE("invalid_context_is_already_counted")
 {
   auto& manager = ThreadContextManager::instance();

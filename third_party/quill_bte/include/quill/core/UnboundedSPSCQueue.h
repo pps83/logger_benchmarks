@@ -57,16 +57,18 @@ private:
      * @param bounded_queue_capacity the capacity of the fixed buffer
      * @param huge_pages_policy enables huge pages
      * @param prefault false leaves the buffer's pages to fault in as they are written
+     * @param numa_node the NUMA node whose memory holds the buffer
      */
-    explicit Node(size_t bounded_queue_capacity, HugePagesPolicy huge_pages_policy, bool prefault = true)
+    explicit Node(size_t bounded_queue_capacity, HugePagesPolicy huge_pages_policy, bool prefault, uint32_t numa_node)
       : bounded_queue(bounded_queue_capacity, huge_pages_policy, BoundedSPSCQueue::default_reader_store_percent,
-                      prefault)
+                      prefault, numa_node)
     {
     }
 
     /** Constructs without throwing; check bounded_queue.has_storage() before using the node */
-    Node(std::nothrow_t, size_t bounded_queue_capacity, HugePagesPolicy huge_pages_policy) noexcept
-      : bounded_queue(std::nothrow, bounded_queue_capacity, huge_pages_policy)
+    Node(std::nothrow_t, size_t bounded_queue_capacity, HugePagesPolicy huge_pages_policy, uint32_t numa_node) noexcept
+      : bounded_queue(std::nothrow, bounded_queue_capacity, huge_pages_policy,
+                      BoundedSPSCQueue::default_reader_store_percent, numa_node)
     {
     }
 
@@ -95,11 +97,13 @@ public:
 
   /**
    * Constructor
+   * @param numa_node the NUMA node whose memory holds the queue and each buffer it grows into
    */
   UnboundedSPSCQueue(size_t initial_bounded_queue_capacity, size_t max_capacity,
-                     HugePagesPolicy huge_pages_policy = quill::HugePagesPolicy::Never, bool prefault = true)
+                     HugePagesPolicy huge_pages_policy = quill::HugePagesPolicy::Never, bool prefault = true,
+                     uint32_t numa_node = no_numa_node)
     : _max_capacity(next_power_of_two(max_capacity)),
-      _producer(new Node(initial_bounded_queue_capacity, huge_pages_policy, prefault)),
+      _producer(new Node(initial_bounded_queue_capacity, huge_pages_policy, prefault, numa_node)),
       _consumer(_producer)
   {
   }
@@ -217,7 +221,8 @@ public:
     // Frontend writes use finish_and_commit_write*, so the old queue is already published.
     // We want to shrink the queue, we will create a new queue with a smaller size
     // the consumer will switch to the newer queue after emptying and deallocating the older queue
-    auto const next_node = new Node{capacity, _producer->bounded_queue.huge_pages_policy()};
+    auto const next_node =
+      new Node{capacity, _producer->bounded_queue.huge_pages_policy(), true, _producer->bounded_queue.numa_node()};
 
     // store the new node pointer as next in the current node
     _producer->next.store(next_node, std::memory_order_release);
@@ -396,7 +401,8 @@ private:
     // unavailable) keep using the current node and block or drop as at the maximum capacity.
     // The std::nothrow node is also not pre-faulted, which would stall this log call.
     Node* const next_node =
-      new (std::nothrow) Node{std::nothrow, capacity, _producer->bounded_queue.huge_pages_policy()};
+      new (std::nothrow) Node{std::nothrow, capacity, _producer->bounded_queue.huge_pages_policy(),
+                              _producer->bounded_queue.numa_node()};
 
     if (QUILL_UNLIKELY(!next_node || !next_node->bounded_queue.has_storage()))
     {

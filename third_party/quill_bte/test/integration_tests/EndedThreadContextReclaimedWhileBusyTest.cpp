@@ -52,18 +52,14 @@ void log_and_end(Logger* logger, size_t count, size_t* capacity)
 }
 
 /**
- * Logs its lines, then stays alive until released
+ * Logs until released, so that every poll of the backend finds its lines
  */
-void log_and_wait(Logger* logger, size_t count, std::atomic<bool>* logged, std::atomic<bool> const* release)
+void log_until_released(Logger* logger, std::atomic<size_t>* logged, std::atomic<bool> const* release)
 {
-  for (size_t i = 0; i < count; ++i)
-  {
-    LOG_INFO(logger, "live thread line {}", i);
-  }
-  logged->store(true);
   while (!release->load())
   {
-    std::this_thread::yield();
+    LOG_INFO(logger, "live thread line {}", logged->load());
+    logged->fetch_add(1);
   }
 }
 
@@ -73,8 +69,6 @@ TEST_CASE("ended_thread_contexts_are_reclaimed_while_another_thread_keeps_the_ba
   ManualBackendWorker* backend = Backend::acquire_manual_backend_worker();
   BackendOptions bo;
   bo.error_notifier = [](std::string const&) {};
-  // Below the soft limit each poll writes one line, so the live thread's lines stay pending while the others go out
-  bo.transit_events_soft_limit = bo.transit_events_hard_limit;
   backend->init(bo);
 
   auto sink = Frontend::create_or_get_sink<CountingSink>("counting_sink");
@@ -96,20 +90,22 @@ TEST_CASE("ended_thread_contexts_are_reclaimed_while_another_thread_keeps_the_ba
     }
   }
 
-  // Logged after the ended threads' lines, so they are written last and the backend has work until then
-  size_t constexpr live_lines{100};
-  std::atomic<bool> logged{false};
+  // The live thread logs all the time, so the backend has no idle poll until it is released
+  std::atomic<size_t> live_logged{0};
   std::atomic<bool> release{false};
-  std::thread live{log_and_wait, logger, live_lines, &logged, &release};
-  while (!logged.load())
+  std::thread live{log_until_released, logger, &live_logged, &release};
+  while (live_logged.load() == 0)
   {
     std::this_thread::yield();
   }
 
   auto& thread_context_manager = detail::ThreadContextManager::instance();
-  while (thread_context_manager.has_invalid_thread_context() && (counting_sink.live_lines.load() < live_lines))
+  size_t constexpr max_polls{1000000};
+  size_t polls{0};
+  while (thread_context_manager.has_invalid_thread_context() && (polls < max_polls))
   {
     backend->poll_one();
+    ++polls;
   }
   bool const reclaimed = !thread_context_manager.has_invalid_thread_context();
   size_t const live_written = counting_sink.live_lines.load();
@@ -117,10 +113,10 @@ TEST_CASE("ended_thread_contexts_are_reclaimed_while_another_thread_keeps_the_ba
   live.join();
 
   REQUIRE(reclaimed);
-  REQUIRE_LT(live_written, live_lines);
+  REQUIRE_LT(live_written, live_logged.load());
 
   backend->shutdown();
   REQUIRE_EQ(counting_sink.ended_lines.load(), thread_count / 2 * (grown_lines + few_lines));
-  REQUIRE_EQ(counting_sink.live_lines.load(), live_lines);
+  REQUIRE_EQ(counting_sink.live_lines.load(), live_logged.load());
   Frontend::remove_logger(logger);
 }

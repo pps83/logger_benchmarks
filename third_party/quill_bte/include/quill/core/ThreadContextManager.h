@@ -91,18 +91,19 @@ public:
   /***/
   ThreadContext(QueueType queue_type, size_t initial_queue_capacity,
                 QUILL_MAYBE_UNUSED size_t unbounded_queue_max_capacity, HugePagesPolicy huge_pages_policy,
-                bool prefault_queue = true)
-    : _queue_type(queue_type)
+                bool prefault_queue = true, uint32_t numa_node = no_numa_node)
+    : _queue_type(queue_type), _numa_node(numa_node)
   {
     if (has_unbounded_queue_type())
     {
-      new (&_spsc_queue_union.unbounded_spsc_queue)
-        UnboundedSPSCQueue{initial_queue_capacity, unbounded_queue_max_capacity, huge_pages_policy, prefault_queue};
+      new (&_spsc_queue_union.unbounded_spsc_queue) UnboundedSPSCQueue{
+        initial_queue_capacity, unbounded_queue_max_capacity, huge_pages_policy, prefault_queue, numa_node};
     }
     else if (has_bounded_queue_type())
     {
-      new (&_spsc_queue_union.bounded_spsc_queue) BoundedSPSCQueue{
-        initial_queue_capacity, huge_pages_policy, BoundedSPSCQueue::default_reader_store_percent, prefault_queue};
+      new (&_spsc_queue_union.bounded_spsc_queue)
+        BoundedSPSCQueue{initial_queue_capacity, huge_pages_policy, BoundedSPSCQueue::default_reader_store_percent,
+                         prefault_queue, numa_node};
     }
   }
 
@@ -162,6 +163,9 @@ public:
   {
     return _conditional_arg_size_cache;
   }
+
+  /** The NUMA node whose memory holds the queue, or no_numa_node */
+  QUILL_NODISCARD uint32_t numa_node() const noexcept { return _numa_node; }
 
   /***/
   QUILL_NODISCARD QUILL_ATTRIBUTE_HOT bool has_bounded_queue_type() const noexcept
@@ -312,6 +316,7 @@ private:
   size_t _logger_removal_target{0}; /**< backend-owned, see BackendWorker::_start_logger_removal() */
   bool _seen_by_backend{false}; /**< the backend listed it since its thread took it; written by both, ordered by the manager's lock */
   QueueType _queue_type;
+  uint32_t const _numa_node;
   bool _last_event_larger_than_queue{false}; /**< frontend only, see drop_event_if_larger_than_queue() */
   std::atomic<bool> _valid{true}; /**< is this context valid, set by the frontend, read by the backend thread */
   alignas(QUILL_CACHE_LINE_ALIGNED) std::atomic<size_t> _failure_counter{0};
@@ -369,6 +374,12 @@ struct FrontendOptionsValues
    * pre-faulted.
    */
   bool prefault_queue{true};
+  /**
+   * The NUMA node whose memory holds the queue of the thread that makes it, or no_numa_node. Not
+   * compared, as prefault_queue. A thread takes a pooled context of its own node only, and the
+   * backend makes the spare for the node of the thread that took a context last.
+   */
+  uint32_t numa_node{no_numa_node};
 };
 
 class ThreadContextManager
@@ -437,10 +448,14 @@ public:
       LockGuard const lock{_spinlock};
       _pool_frontend_options = frontend_options;
 
-      if (!_pooled_thread_contexts.empty())
+      for (size_t i = _pooled_thread_contexts.size(); i != 0; --i)
       {
-        thread_context = std::move(_pooled_thread_contexts.back());
-        _pooled_thread_contexts.pop_back();
+        if (_pooled_thread_contexts[i - 1]->numa_node() == frontend_options.numa_node)
+        {
+          thread_context = std::move(_pooled_thread_contexts[i - 1]);
+          _pooled_thread_contexts.erase(_pooled_thread_contexts.begin() + static_cast<std::ptrdiff_t>(i - 1));
+          break;
+        }
       }
     }
 
@@ -456,7 +471,7 @@ public:
     return std::make_shared<ThreadContext>(
       frontend_options.queue_type, frontend_options.initial_queue_capacity,
       frontend_options.unbounded_queue_max_capacity, frontend_options.huge_pages_policy,
-      frontend_options.prefault_queue);
+      frontend_options.prefault_queue, frontend_options.numa_node);
   }
 
   /**
@@ -473,7 +488,7 @@ public:
     FrontendOptionsValues frontend_options{};
     {
       LockGuard const lock{_spinlock};
-      if ((max_pooled_thread_contexts == 0) || !_pooled_thread_contexts.empty())
+      if ((max_pooled_thread_contexts == 0) || _has_pooled_context(_pool_frontend_options.numa_node))
       {
         return;
       }
@@ -484,7 +499,8 @@ public:
     // Built outside the lock: the queue is large and zero-filled on construction
     auto thread_context = std::make_shared<ThreadContext>(
       frontend_options.queue_type, frontend_options.initial_queue_capacity,
-      frontend_options.unbounded_queue_max_capacity, frontend_options.huge_pages_policy);
+      frontend_options.unbounded_queue_max_capacity, frontend_options.huge_pages_policy, true,
+      frontend_options.numa_node);
 
     // Recycled contexts may have filled the pool meanwhile; the spare is then freed after the lock
     LockGuard const lock{_spinlock};
@@ -611,7 +627,7 @@ public:
     if (_has_grown_queue(*removed_thread_context))
     {
       // Freed, so new threads start small; the backend makes a spare of the initial size if none is left
-      if (_pooled_thread_contexts.empty())
+      if (!_has_pooled_context(_pool_frontend_options.numa_node))
       {
         _spare_thread_context_wanted.store(true, std::memory_order_relaxed);
       }
@@ -664,6 +680,19 @@ private:
   {
     return for_queue ? _frontend_options.can_share_queues_with(frontend_options)
                      : (_frontend_options == frontend_options);
+  }
+
+  /** Under the lock: whether a pooled context has its queue in the node's memory */
+  QUILL_NODISCARD bool _has_pooled_context(uint32_t numa_node) const noexcept
+  {
+    for (auto const& thread_context : _pooled_thread_contexts)
+    {
+      if (thread_context->numa_node() == numa_node)
+      {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**

@@ -201,6 +201,24 @@ TEST_CASE("bounded_queue_prepare_write_larger_than_capacity_fails")
   REQUIRE_EQ(buffer.prepare_write(128u), nullptr);
 }
 
+TEST_CASE("bounded_queue_on_a_numa_node")
+{
+  // Node 0 exists on every machine
+  BoundedSPSCQueue buffer{4096u, quill::HugePagesPolicy::Never, BoundedSPSCQueue::default_reader_store_percent, false,
+                          0u};
+  REQUIRE_EQ(buffer.numa_node(), 0u);
+
+  std::byte* write_buf = buffer.prepare_write(4000u);
+  REQUIRE_NE(write_buf, nullptr);
+  std::memset(write_buf, 1, 4000u);
+  buffer.finish_write(4000u);
+  buffer.commit_write();
+
+  std::byte* read_buf = buffer.prepare_read();
+  REQUIRE_NE(read_buf, nullptr);
+  REQUIRE_EQ(read_buf[3999], std::byte{1});
+}
+
 TEST_CASE("bounded_queue_write_after_drain_uses_full_capacity")
 {
   // default reader_store_percent 5 -> the reader publishes its position every 204 bytes

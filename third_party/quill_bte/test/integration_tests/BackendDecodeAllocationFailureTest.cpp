@@ -283,6 +283,8 @@ TEST_CASE("backend_decode_failure_drops_the_record")
   // A buffer of four events, so that the named arguments below reuse the ones of earlier events
   options.transit_event_buffer_initial_capacity = 4;
   options.error_notifier = [&errors](std::string const&) { ++errors; };
+  // A pooled context could keep the late thread below from being new to the backend
+  options.max_pooled_thread_contexts = 0;
   auto* worker = quill::Backend::acquire_manual_backend_worker();
   worker->init(options);
 

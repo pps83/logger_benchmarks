@@ -22,14 +22,23 @@ extern "C"
 {
   #if defined(_WIN64)
   __declspec(dllimport) void* __stdcall VirtualAlloc(void*, unsigned long long, unsigned long, unsigned long);
+  __declspec(dllimport) void* __stdcall VirtualAllocExNuma(void*, void*, unsigned long long, unsigned long,
+                                                           unsigned long, unsigned long);
   __declspec(dllimport) int __stdcall VirtualFree(void*, unsigned long long, unsigned long);
   #else
   __declspec(dllimport) void* __stdcall VirtualAlloc(void*, unsigned long, unsigned long, unsigned long);
+  __declspec(dllimport) void* __stdcall VirtualAllocExNuma(void*, void*, unsigned long, unsigned long, unsigned long,
+                                                           unsigned long);
   __declspec(dllimport) int __stdcall VirtualFree(void*, unsigned long, unsigned long);
   #endif
+  __declspec(dllimport) void* __stdcall GetCurrentProcess();
 }
 #else
   #include <sys/mman.h>
+  #if defined(__linux__)
+    #include <sys/syscall.h>
+    #include <unistd.h>
+  #endif
 #endif
 
 #if defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64)
@@ -55,6 +64,12 @@ QUILL_NODISCARD constexpr size_t align_queue_record_size(size_t n) noexcept
 {
   return (n + 7u) & ~static_cast<size_t>(7u);
 }
+
+/**
+ * A queue made with no NUMA node gets its memory where the operating system puts it: in the node
+ * of the thread that first writes each page
+ */
+constexpr uint32_t no_numa_node{0xFFFFFFFFu};
 
 /** Records larger than this request their cache lines before they are encoded, see
  * prefetch_record_for_write() */
@@ -128,13 +143,15 @@ public:
   /**
    * @param prefault false leaves each page of the storage to fault in when it is first written,
    * which makes the construction much faster
+   * @param numa_node the NUMA node whose memory holds the storage, whichever thread writes it first
    * @throws QuillError if the capacity is too large or the storage cannot be allocated
    */
   QUILL_ATTRIBUTE_HOT explicit BoundedSPSCQueueImpl(integer_type capacity,
                                                     HugePagesPolicy huge_pages_policy = HugePagesPolicy::Never,
                                                     integer_type reader_store_percent = default_reader_store_percent,
-                                                    bool prefault = true)
-    : BoundedSPSCQueueImpl(std::nothrow, _validate_capacity(capacity), huge_pages_policy, reader_store_percent)
+                                                    bool prefault = true, uint32_t numa_node = no_numa_node)
+    : BoundedSPSCQueueImpl(std::nothrow, _validate_capacity(capacity), huge_pages_policy, reader_store_percent,
+                           numa_node)
   {
     if (QUILL_UNLIKELY(!has_storage()))
     {
@@ -159,19 +176,21 @@ public:
    * which would stall that log call for a time proportional to the capacity.
    */
   BoundedSPSCQueueImpl(std::nothrow_t, integer_type capacity, HugePagesPolicy huge_pages_policy,
-                       integer_type reader_store_percent = default_reader_store_percent) noexcept
+                       integer_type reader_store_percent = default_reader_store_percent,
+                       uint32_t numa_node = no_numa_node) noexcept
     : _capacity(static_cast<integer_type>(next_power_of_two(static_cast<size_t>(capacity)))),
       _mask(_capacity - 1),
       _bytes_per_batch(static_cast<integer_type>(
         (static_cast<double>(_capacity) * static_cast<double>(reader_store_percent)) / 100.0)),
-      _huge_pages_policy(huge_pages_policy)
+      _huge_pages_policy(huge_pages_policy),
+      _numa_node(numa_node)
   {
     if (!_is_supported_capacity(next_power_of_two(static_cast<size_t>(capacity))))
     {
       return;
     }
 
-    _storage = _allocate_storage(2u * static_cast<size_t>(_capacity), huge_pages_policy, _mapped_size);
+    _storage = _allocate_storage(2u * static_cast<size_t>(_capacity), huge_pages_policy, numa_node, _mapped_size);
 
     if (!_storage)
     {
@@ -376,6 +395,8 @@ public:
 
   QUILL_NODISCARD HugePagesPolicy huge_pages_policy() const noexcept { return _huge_pages_policy; }
 
+  QUILL_NODISCARD uint32_t numa_node() const noexcept { return _numa_node; }
+
   /** @return false if a std::nothrow constructed queue could not allocate its storage */
   QUILL_NODISCARD bool has_storage() const noexcept { return _storage != nullptr; }
 
@@ -447,10 +468,12 @@ private:
    * it allocates a block this large, so threads that make their queues at the same time would
    * wait for each other.
    * @param size the bytes of both mirrored halves of the queue
+   * @param numa_node the node whose memory holds the pages, or no_numa_node
    * @param mapped_size set to the length to release with _free_storage()
    * @return the storage, or nullptr with errno set on failure
    */
   QUILL_NODISCARD static std::byte* _allocate_storage(size_t size, QUILL_MAYBE_UNUSED HugePagesPolicy huge_pages_policy,
+                                                      QUILL_MAYBE_UNUSED uint32_t numa_node,
                                                       size_t& mapped_size) noexcept
   {
     mapped_size = size;
@@ -458,7 +481,9 @@ private:
 #if defined(_WIN32)
     constexpr unsigned long mem_commit_and_reserve{0x3000}; // MEM_COMMIT | MEM_RESERVE
     constexpr unsigned long page_readwrite{0x04};           // PAGE_READWRITE
-    void* const mem = ::VirtualAlloc(nullptr, size, mem_commit_and_reserve, page_readwrite);
+    void* const mem = (numa_node == no_numa_node)
+      ? ::VirtualAlloc(nullptr, size, mem_commit_and_reserve, page_readwrite)
+      : ::VirtualAllocExNuma(::GetCurrentProcess(), nullptr, size, mem_commit_and_reserve, page_readwrite, numa_node);
 
     if (!mem)
     {
@@ -484,6 +509,7 @@ private:
       if (mem != MAP_FAILED)
       {
         mapped_size = huge_pages_size;
+        _prefer_numa_node(mem, huge_pages_size, numa_node);
         return static_cast<std::byte*>(mem);
       }
 
@@ -497,9 +523,41 @@ private:
   #endif
 
     void* const mem = ::mmap(nullptr, size, PROT_READ | PROT_WRITE, flags, -1, 0);
-    return (mem == MAP_FAILED) ? nullptr : static_cast<std::byte*>(mem);
+
+    if (mem == MAP_FAILED)
+    {
+      return nullptr;
+    }
+
+    _prefer_numa_node(mem, size, numa_node);
+    return static_cast<std::byte*>(mem);
 #endif
   }
+
+#if !defined(_WIN32)
+  /** Asks Linux to take the pages of a new mapping from the node's memory before any is written */
+  static void _prefer_numa_node(QUILL_MAYBE_UNUSED void* mem, QUILL_MAYBE_UNUSED size_t size,
+                                QUILL_MAYBE_UNUSED uint32_t numa_node) noexcept
+  {
+  #if defined(__linux__) && defined(SYS_mbind)
+    constexpr size_t node_mask_words{16};
+    constexpr size_t bits_per_word{8u * sizeof(unsigned long)};
+
+    if (numa_node >= node_mask_words * bits_per_word)
+    {
+      return;
+    }
+
+    unsigned long node_mask[node_mask_words]{};
+    node_mask[numa_node / bits_per_word] = 1ul << (numa_node % bits_per_word);
+
+    // MPOL_PREFERRED. The kernel reads one bit fewer than maxnode. A failure leaves the pages
+    // where Linux puts them, which works as well
+    constexpr int mpol_preferred{1};
+    (void)::syscall(SYS_mbind, mem, size, mpol_preferred, node_mask, node_mask_words * bits_per_word + 1u, 0u);
+  #endif
+  }
+#endif
 
   /**
    * The part of the storage that is written to: the logical queue region and the start of the
@@ -538,6 +596,7 @@ private:
   std::byte* _storage{nullptr};
   size_t _mapped_size{0}; /**< Length to munmap(); only needed when the queue is destroyed */
   HugePagesPolicy const _huge_pages_policy;
+  uint32_t const _numa_node;
 
   QueueProducer<integer_type> _producer;
 
