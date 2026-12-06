@@ -85,3 +85,4 @@ target_link_libraries(quill_v13 INTERFACE Threads::Threads)
 
 add_subdirectory(benchmarks)
 include(benchmarks/first_log/FirstLog.cmake)
+include(benchmarks/call_site_size/CallSiteSize.cmake)
