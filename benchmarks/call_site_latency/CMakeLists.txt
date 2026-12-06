@@ -118,3 +118,8 @@ add_call_site_latency_benchmark(bqlog DISABLED
 
 add_call_site_latency_benchmark(boost_log DISABLED
   SOURCE benchmark_boost_log_call_site_latency.cpp LIBRARIES boost_log Threads::Threads)
+
+# bte's LOG (bte/, on the Quill fork in third_party/quill_bte) without its repeat count, which no other logger has;
+# it has no log levels and no std::vector support
+add_call_site_latency_benchmark(bte
+  SOURCE benchmark_bte_call_site_latency.cpp LIBRARIES btelog_no_repeat PAYLOADS int_int_double int_int_largestr)

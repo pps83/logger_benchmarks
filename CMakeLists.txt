@@ -68,4 +68,7 @@ endif()
 logger_benchmarks_add_bqlog()
 logger_benchmarks_add_boost_log()
 
+# bte's LOG as tools/sync_bte.py copies it, on the Quill fork in third_party/quill_bte
+add_subdirectory(bte EXCLUDE_FROM_ALL)
+
 add_subdirectory(benchmarks)

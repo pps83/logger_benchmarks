@@ -1,0 +1,89 @@
+#include "call_site_latency_bench.h"
+#include "SyncLog.h"
+#include "log.h"
+
+#include <stdio.h>
+#include <string>
+
+#ifdef _WIN32
+  #include <tlhelp32.h>
+#endif
+
+// backtest-engine's LOG: its logger thread writes every line to a file
+static FILE* gLogFile = nullptr;
+
+#ifdef _WIN32
+// A Windows thread gets the process's affinity, not its creator's, so the logger thread is found by its name
+static void pinLoggerThread()
+{
+  HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+  THREADENTRY32 entry{sizeof(entry)};
+  for (BOOL more = Thread32First(snapshot, &entry); more; more = Thread32Next(snapshot, &entry))
+  {
+    if (entry.th32OwnerProcessID != GetCurrentProcessId())
+    {
+      continue;
+    }
+    HANDLE thread = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE, entry.th32ThreadID);
+    PWSTR name = nullptr;
+    if (thread != nullptr && SUCCEEDED(GetThreadDescription(thread, &name)) && wcscmp(name, L"AsyncLog") == 0)
+    {
+      SetThreadAffinityMask(thread, DWORD_PTR{1} << bench_cpu(5));
+    }
+    LocalFree(name);
+    CloseHandle(thread);
+  }
+  CloseHandle(snapshot);
+}
+#endif
+
+static void writeLine(uint32_t, std::string_view, std::string_view message)
+{
+  fwrite(message.data(), 1, message.size(), gLogFile);
+  fputc('\n', gLogFile);
+}
+
+void bte_benchmark(std::vector<int32_t> thread_count_array, size_t num_iterations_per_thread)
+{
+  gLogFile = fopen("bte_call_site_latency.log", "w");
+  setLogLineHook(writeLine);
+
+  // The logger thread gets the other backends' core; on Linux from the thread whose first LOG starts it
+  set_thread_affinity(5);
+  LOG("Logger thread start");
+  LOG();
+#ifdef _WIN32
+  pinLoggerThread();
+#endif
+
+#ifdef BENCH_INT_INT_DOUBLE
+  auto log_func = [](uint64_t i, uint64_t j, double d)
+  { LOG("Logging int: {}, int: {}, double: {}", i, j, d); };
+#elif defined(BENCH_INT_INT_LARGESTR)
+  auto log_func = [](uint64_t i, uint64_t j, std::string const& s)
+  { LOG("Logging int: {}, int: {}, string: {}", i, j, s); };
+#else
+  static_assert(false, "define BENCH_INT_INT_DOUBLE or BENCH_INT_INT_LARGESTR");
+#endif
+
+  auto on_start = []()
+  {
+    LOG("Warm up");
+    LOG();
+  };
+
+  auto on_exit = []() {};
+
+  for (auto thread_count : thread_count_array)
+  {
+    run_benchmark("Logger: bte LOG - Benchmark: Caller Thread Latency", thread_count, num_iterations_per_thread,
+                  MESSAGES_PER_ITERATION, on_start, log_func, on_exit);
+  }
+
+  LOG();
+  setLogLineHook(nullptr);
+  fclose(gLogFile);
+}
+
+/***/
+int main(int, char*[]) { bte_benchmark(THREAD_LIST_COUNT, ITERATIONS); }

@@ -27,6 +27,7 @@ function(bte_log_library NAME)
         target_compile_definitions(${NAME} PUBLIC NOMINMAX= WIN32_LEAN_AND_MEAN= _CRT_SECURE_NO_WARNINGS=
                                    _WIN32_WINNT=0x0A00 WINVER=0x0A00)
     endif()
+    target_compile_features(${NAME} PUBLIC cxx_std_23)
     target_include_directories(${NAME} PUBLIC src ${THIRD_PARTY}/quill_bte/include ${THIRD_PARTY}/int128/include)
     if (MSVC)
         target_compile_options(${NAME} PUBLIC /Zc:preprocessor /bigobj /utf-8)
