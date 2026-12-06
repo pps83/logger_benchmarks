@@ -1,0 +1,327 @@
+.. title:: API Reference
+
+.. meta::
+   :description: Reference of Quill's public C++ API: Backend, Frontend, Logger, BackendOptions, FrontendOptions, sinks, filters, codecs and the other classes and functions.
+
+User's API
+==========
+
+Look up public options, aliases, classes and sinks here. For usage examples, see the :doc:`guides` and
+:doc:`recipes`. To link ``quill::`` types from downstream Doxygen documentation, use the published tag file.
+
+.. code-block:: ini
+
+   TAGFILES = https://quillcpp.readthedocs.io/en/latest/quill.tag=https://quillcpp.readthedocs.io/en/latest/
+
+.. contents:: On this page
+   :local:
+   :depth: 1
+   :backlinks: none
+   :class: quill-page-index
+
+Backend Options
+---------------
+
+.. doxygenstruct:: BackendOptions
+   :members:
+
+Backend Class
+-------------
+
+.. doxygenclass:: Backend
+   :members:
+
+BackendTscClock Class
+---------------------
+
+.. doxygenclass:: BackendTscClock
+   :members:
+
+ClockSource Class
+-----------------
+
+.. doxygenclass:: ClockSource
+   :members:
+
+UserClockSource Class
+---------------------
+
+.. doxygenclass:: UserClockSource
+   :members:
+
+Timestamp Types
+---------------
+
+.. doxygenenum:: TimestampType
+
+SignalHandler Options
+---------------------
+
+.. doxygenstruct:: SignalHandlerOptions
+   :members:
+
+Frontend Options
+----------------
+
+.. doxygenstruct:: FrontendOptions
+   :members:
+
+Frontend Class
+--------------
+
+.. doxygenclass:: FrontendImpl
+   :members:
+
+Frontend Alias
+--------------
+
+.. doxygentypedef:: Frontend
+
+MetricLabel Struct
+------------------
+
+.. doxygenstruct:: MetricLabel
+   :members:
+
+MetricMetadata Class
+--------------------
+
+.. doxygenclass:: MetricMetadata
+   :members:
+
+Log Levels
+----------
+
+.. doxygenenum:: LogLevel
+
+Tags Struct
+-----------
+
+.. doxygenstruct:: Tags
+   :members:
+
+LoggerImpl Class
+----------------
+
+.. doxygenclass:: LoggerImpl
+   :members:
+
+Logger Alias
+------------
+
+.. doxygentypedef:: Logger
+
+PatternFormatter Class
+----------------------
+
+.. doxygenclass:: PatternFormatter
+   :members:
+
+PatternFormatterOptions Class
+-----------------------------
+
+.. doxygenclass:: PatternFormatterOptions
+   :members:
+
+Sink Class
+----------
+
+.. doxygenclass:: Sink
+   :members:
+
+Sink Flush Reasons
+------------------
+
+.. doxygenenum:: SinkFlushReason
+
+LogRecord Struct
+----------------
+
+.. doxygenstruct:: LogRecord
+   :members:
+
+MetricRecord Struct
+-------------------
+
+.. doxygenstruct:: MetricRecord
+   :members:
+
+BinaryRecord Struct
+-------------------
+
+.. doxygenstruct:: BinaryRecord
+   :members:
+
+Filter Class
+------------
+
+.. doxygenclass:: Filter
+   :members:
+
+FileSinkConfig Class
+--------------------
+
+.. doxygenclass:: FileSinkConfig
+   :members:
+
+BinaryRecordFraming Enum
+------------------------
+
+.. doxygenenum:: BinaryRecordFraming
+
+FileSink Class
+--------------------
+
+.. doxygenclass:: FileSink
+   :members:
+
+File Event Types
+----------------
+
+.. doxygentypedef:: FileEventNotifierHandle
+
+.. doxygenstruct:: FileEventNotifier
+   :members:
+
+RotatingSink Class
+----------------------------
+
+.. doxygenclass:: RotatingSink
+   :members:
+
+RotatingFileSinkConfig Class
+----------------------------
+
+.. doxygenclass:: RotatingFileSinkConfig
+   :members:
+
+RotatingFileSink Alias
+----------------------
+
+.. doxygentypedef:: RotatingFileSink
+
+JsonFileSink Class
+------------------
+
+.. doxygenclass:: JsonFileSink
+   :members:
+
+RotatingJsonFileSink Alias
+--------------------------
+
+.. doxygentypedef:: RotatingJsonFileSink
+
+JsonConsoleSink Class
+---------------------
+
+.. doxygenclass:: JsonConsoleSink
+   :members:
+
+StreamSink Class
+----------------
+
+.. doxygenclass:: StreamSink
+   :members:
+
+ConsoleSinkConfig Class
+-----------------------
+
+.. doxygenclass:: ConsoleSinkConfig
+   :members:
+
+ConsoleSink Class
+-----------------
+
+.. doxygenclass:: ConsoleSink
+   :members:
+
+AndroidSinkConfig Class
+-----------------------
+
+.. doxygenclass:: AndroidSinkConfig
+   :members:
+
+AndroidSink Class
+-----------------
+
+.. doxygenclass:: AndroidSink
+   :members:
+
+NullSink Class
+--------------
+
+.. doxygenclass:: NullSink
+   :members:
+
+SyslogSink Class
+----------------
+
+.. doxygenclass:: SyslogSink
+   :members:
+
+SyslogSinkConfig Class
+----------------------
+
+.. doxygenclass:: SyslogSinkConfig
+   :members:
+
+SystemdSink Class
+-----------------
+
+.. doxygenclass:: SystemdSink
+   :members:
+
+SystemdSinkConfig Class
+-----------------------
+
+.. doxygenclass:: SystemdSinkConfig
+   :members:
+
+PrometheusSink Class
+--------------------
+
+Optional sink for exporting Quill metric samples through ``prometheus-cpp``.
+
+.. doxygenclass:: PrometheusSink
+   :members: PrometheusSink, registry, exposer, exposer_scrape_endpoint, exposer_listening_ports, has_metric, register_counter, register_gauge, register_histogram, register_summary, register_counter_family, register_gauge_family, register_histogram_family, register_summary_family, linear_buckets, exponential_buckets, unregister_metric
+
+PrometheusSink::ExposerConfiguration Struct
+-------------------------------------------
+
+.. doxygenstruct:: PrometheusSink::ExposerConfiguration
+   :members:
+
+PrometheusSink::SummaryQuantile Struct
+--------------------------------------
+
+.. doxygenstruct:: PrometheusSink::SummaryQuantile
+   :members:
+
+PrometheusSink::GaugeUpdateMode Enum
+------------------------------------
+
+.. doxygenenum:: PrometheusSink::GaugeUpdateMode
+
+ManualBackendWorker Class
+-------------------------
+
+.. doxygenclass:: ManualBackendWorker
+   :members:
+
+CsvWriter Class
+---------------
+
+.. doxygenclass:: CsvWriter
+   :members:
+
+BinaryWriter Class
+------------------
+
+.. doxygenclass:: BinaryWriterImpl
+   :members:
+
+PcapWriter Class
+----------------
+
+.. doxygenclass:: PcapWriterImpl
+   :members:

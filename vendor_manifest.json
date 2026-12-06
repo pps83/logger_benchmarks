@@ -68,6 +68,27 @@
       "repo_url": "https://github.com/choll/xtr.git",
       "ref": "d0428bf5c64454e84ee79a6144bf1e7831d37e56",
       "target_dir": "third_party/xtr"
+    },
+    {
+      "name": "quill_bte",
+      "repo_url": "https://github.com/pps83/quill.git",
+      "ref": "5fbeb10075383cee2a305f96560b97dddf1a7488",
+      "target_dir": "third_party/quill_bte",
+      "skip_update": true
+    },
+    {
+      "name": "int128",
+      "repo_url": "https://github.com/pps83/int128.git",
+      "ref": "b86fd1b372bb5171b37dcdf33ecc3ff8985e0e5f",
+      "target_dir": "third_party/int128",
+      "skip_update": true
+    },
+    {
+      "name": "googletest",
+      "repo_url": "https://github.com/pps83/googletest.git",
+      "ref": "a5fff33f9798ad76cbf9c64a18d5503ef8b16413",
+      "target_dir": "third_party/googletest",
+      "skip_update": true
     }
   ]
 }
