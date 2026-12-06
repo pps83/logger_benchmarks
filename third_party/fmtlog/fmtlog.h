@@ -195,7 +195,7 @@ public:
           free_write_cnt = BLK_CNT - write_idx;
           if (blk_sz >= free_write_cnt && read_idx_cache != 0) { // wrap around
             blk[0].size = 0;
-            blk[write_idx].size = 1;
+            *(volatile uint32_t*)&blk[write_idx].size = 1;
             write_idx = 0;
             free_write_cnt = read_idx_cache;
           }
@@ -215,7 +215,7 @@ public:
     }
 
     inline const MsgHeader* front() {
-      uint32_t size = blk[read_idx].size;
+      uint32_t size = *(volatile uint32_t*)&blk[read_idx].size;
       if (size == 1) { // wrap around
         read_idx = 0;
         size = blk[0].size;
