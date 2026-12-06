@@ -18,7 +18,10 @@
 #if defined(_WIN32)
   #include <winioctl.h>
 #else
+  #include <fcntl.h>
   #include <sys/stat.h>
+  #include <sys/wait.h>
+  #include <unistd.h>
 #endif
 
 TEST_SUITE_BEGIN("RotatingFileSink");
@@ -71,6 +74,68 @@ private:
   uint32_t _rename_call_count{0};
   uint32_t _fail_on_call{0};
 };
+
+class BackupTrackingRotatingFileSink : public RotatingFileSink
+{
+public:
+  using RotatingFileSink::RotatingFileSink;
+
+  auto const& created_files() const { return _created_files; }
+};
+
+/** A file name, and the backup that a sink recovers from it in append mode */
+struct BackupNameCase
+{
+  char const* name;
+  bool is_backup;
+  uint32_t index;
+  char const* date_time;
+};
+
+/**
+ * Starts a sink in append mode next to each file of `cases` on its own, and checks which of them
+ * it recovers as its backups. Recovery and the removal of old files recognise the same names
+ */
+void check_recovered_backup_names(fs::path const& dir, fs::path const& base_filename,
+                                  RotatingFileSinkConfig::RotationNamingScheme naming_scheme,
+                                  std::vector<BackupNameCase> const& cases)
+{
+  RotatingFileSinkConfig cfg;
+  cfg.set_rotation_naming_scheme(naming_scheme);
+  cfg.set_open_mode('a');
+
+  std::error_code ec;
+
+  for (BackupNameCase const& backup_name_case : cases)
+  {
+    std::string const name{backup_name_case.name};
+    CAPTURE(name);
+
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    REQUIRE_FALSE(ec);
+
+    testing::create_file(dir / name, "backup\n");
+    REQUIRE(fs::is_regular_file(dir / name));
+
+    {
+      BackupTrackingRotatingFileSink sink{dir / base_filename, cfg};
+
+      // The active file comes first
+      auto const& created_files = sink.created_files();
+      size_t const expected_size = backup_name_case.is_backup ? size_t{2} : size_t{1};
+      CHECK_EQ(created_files.size(), expected_size);
+
+      if (backup_name_case.is_backup && (created_files.size() == 2))
+      {
+        CHECK_EQ(created_files[1].index, backup_name_case.index);
+        CHECK_EQ(created_files[1].date_time, std::string{backup_name_case.date_time});
+      }
+    }
+  }
+
+  fs::remove_all(dir, ec);
+}
 
 /** The bytes of a file, without the newline translation of a text stream */
 std::string read_file_bytes(fs::path const& filename)
@@ -5475,6 +5540,112 @@ TEST_CASE("rotating_file_sink_dateandtime_append_without_extension_recovers_only
 }
 
 /***/
+TEST_CASE("rotating_file_sink_index_recognises_the_backup_names_it_writes")
+{
+  check_recovered_backup_names("rotating_file_sink_index_backup_names", "app.log",
+                               RotatingFileSinkConfig::RotationNamingScheme::Index,
+                               {{"app.1.log", true, 1, ""},
+                                {"app.10.log", true, 10, ""},
+                                {"app.2147483647.log", true, 2147483647u, ""},
+                                {"app.20240102.log", true, 20240102, ""},
+                                {"app.0.log", false, 0, ""},
+                                {"app.01.log", false, 0, ""},
+                                {"app.2147483648.log", false, 0, ""},
+                                {"app.4294967296.log", false, 0, ""},
+                                {"app..log", false, 0, ""},
+                                {"app.1.2.log", false, 0, ""},
+                                {"app.a.log", false, 0, ""},
+                                {"app.1.txt", false, 0, ""},
+                                {"app.log.1", false, 0, ""},
+                                {"xapp.1.log", false, 0, ""},
+                                {"app1.log", false, 0, ""}});
+
+  check_recovered_backup_names("rotating_file_sink_index_backup_names_without_extension", "app",
+                               RotatingFileSinkConfig::RotationNamingScheme::Index,
+                               {{"app.1", true, 1, ""},
+                                {"app.10", true, 10, ""},
+                                {"app.0", false, 0, ""},
+                                {"app.01", false, 0, ""},
+                                {"app.1.log", false, 0, ""},
+                                {"app.1.2", false, 0, ""},
+                                {"app1", false, 0, ""}});
+}
+
+/***/
+TEST_CASE("rotating_file_sink_date_recognises_the_backup_names_it_writes")
+{
+  check_recovered_backup_names("rotating_file_sink_date_backup_names", "app.log",
+                               RotatingFileSinkConfig::RotationNamingScheme::Date,
+                               {{"app.20240102.log", true, 0, "20240102"},
+                                {"app.00000000.log", true, 0, "00000000"},
+                                {"app.20240102.1.log", true, 1, "20240102"},
+                                {"app.20240102.2147483647.log", true, 2147483647u, "20240102"},
+                                {"app.20240101.20240102.log", true, 20240102, "20240101"},
+                                {"app.20240102.0.log", false, 0, ""},
+                                {"app.20240102.01.log", false, 0, ""},
+                                {"app.20240102.2147483648.log", false, 0, ""},
+                                {"app.20240102..log", false, 0, ""},
+                                {"app.20240102.1.2.log", false, 0, ""},
+                                {"app.1.20240102.log", false, 0, ""},
+                                {"app.2024010.log", false, 0, ""},
+                                {"app.202401021.log", false, 0, ""},
+                                {"app.2024010a.log", false, 0, ""},
+                                {"app.20240102_030405.log", false, 0, ""},
+                                {"app.1.log", false, 0, ""},
+                                {"app.20240102", false, 0, ""}});
+
+  // Without an extension the index comes first, as the date is the extension the index is added to
+  check_recovered_backup_names("rotating_file_sink_date_backup_names_without_extension", "app",
+                               RotatingFileSinkConfig::RotationNamingScheme::Date,
+                               {{"app.20240102", true, 0, "20240102"},
+                                {"app.1.20240102", true, 1, "20240102"},
+                                {"app.123456789.20240102", true, 123456789, "20240102"},
+                                {"app.0.20240102", false, 0, ""},
+                                {"app.01.20240102", false, 0, ""},
+                                {"app.20240102.1", false, 0, ""},
+                                {"app.20240101.20240102", false, 0, ""},
+                                {"app.1.2.20240102", false, 0, ""},
+                                {"app.1.20240102.1", false, 0, ""},
+                                {"app.1.2024010", false, 0, ""},
+                                {"app.1.202401021", false, 0, ""},
+                                {"app.1.20240102_030405", false, 0, ""},
+                                {"app.2024010", false, 0, ""},
+                                {"app.1", false, 0, ""}});
+}
+
+/***/
+TEST_CASE("rotating_file_sink_dateandtime_recognises_the_backup_names_it_writes")
+{
+  check_recovered_backup_names("rotating_file_sink_dateandtime_backup_names", "app.log",
+                               RotatingFileSinkConfig::RotationNamingScheme::DateAndTime,
+                               {{"app.20240102_030405.log", true, 0, "20240102_030405"},
+                                {"app.20240102_030405.1.log", true, 1, "20240102_030405"},
+                                {"app.20240102_030405.0.log", false, 0, ""},
+                                {"app.20240102_030405.01.log", false, 0, ""},
+                                {"app.20240102_030405.1.2.log", false, 0, ""},
+                                {"app.1.20240102_030405.log", false, 0, ""},
+                                {"app.20240102030405.log", false, 0, ""},
+                                {"app.20240102-030405.log", false, 0, ""},
+                                {"app.2024010_0304050.log", false, 0, ""},
+                                {"app.20240102_03040.log", false, 0, ""},
+                                {"app.20240102_0304050.log", false, 0, ""},
+                                {"app.20240102_03040a.log", false, 0, ""},
+                                {"app.20240102.log", false, 0, ""}});
+
+  check_recovered_backup_names("rotating_file_sink_dateandtime_backup_names_without_extension",
+                               "app", RotatingFileSinkConfig::RotationNamingScheme::DateAndTime,
+                               {{"app.20240102_030405", true, 0, "20240102_030405"},
+                                {"app.1.20240102_030405", true, 1, "20240102_030405"},
+                                {"app.0.20240102_030405", false, 0, ""},
+                                {"app.01.20240102_030405", false, 0, ""},
+                                {"app.20240102_030405.1", false, 0, ""},
+                                {"app.20240101_000000.20240102_030405", false, 0, ""},
+                                {"app.1.2.20240102_030405", false, 0, ""},
+                                {"app.1.20240102030405", false, 0, ""},
+                                {"app.1.20240102", false, 0, ""}});
+}
+
+/***/
 TEST_CASE("rotating_file_sink_at_backup_limit_rotates_after_backup_is_removed_externally")
 {
   fs::path const filename = "rotating_file_sink_backup_limit_removed_externally.log";
@@ -6861,6 +7032,149 @@ TEST_CASE("rotating_json_file_sink_ignores_binary_records")
 }
 
 /***/
+TEST_CASE("rotating_sink_retries_only_the_original_external_target")
+{
+#if defined(_WIN32) || defined(QUILL_NO_EXCEPTIONS)
+  return;
+#else
+  fs::path const directory{"rotating_sink_retries_only_the_original_external_target"};
+  fs::path const original = directory / "original.log";
+  fs::path const other = directory / "other.log";
+  fs::path const alias = directory / "current.log";
+  REQUIRE(fs::create_directory(directory));
+  testing::create_file(other, "other target\n");
+  fs::create_symlink(original.filename(), alias);
+
+  {
+    RotatingFileSinkConfig config;
+    config.set_open_mode('a');
+    RotatingFileSink sink{alias, config};
+
+    write_log_statement(sink, 1, "before replacement\n");
+    sink.flush_sink(SinkFlushReason::Explicit);
+
+    REQUIRE(fs::remove(alias));
+    fs::create_symlink(other.filename(), alias);
+    REQUIRE(fs::remove(original));
+
+    write_log_statement(sink, 2, "unlinked\n");
+    sink.flush_sink(SinkFlushReason::Explicit);
+    write_log_statement(sink, 3, "wrong target\n");
+    sink.flush_sink(SinkFlushReason::Explicit);
+    CHECK_EQ(read_file_bytes(other), "other target\n");
+
+    REQUIRE(fs::remove(alias));
+    fs::create_symlink(original.filename(), alias);
+    sink.flush_sink(SinkFlushReason::Explicit);
+    write_log_statement(sink, 4, "recovered\n");
+    sink.flush_sink(SinkFlushReason::Explicit);
+    CHECK_EQ(read_file_bytes(original), "recovered\n");
+  }
+
+  fs::remove_all(directory);
+#endif
+}
+
+/***/
+TEST_CASE("rotating_sink_reopened_by_a_write_checks_rotation_against_the_new_file")
+{
+#if defined(_WIN32) || defined(QUILL_NO_EXCEPTIONS)
+  return;
+#else
+  // An hourly rotation falls due while the replaced file cannot be opened. The write that opens it
+  // again must not rotate the new, empty file, which would leave its first record alone in a backup
+  fs::path const directory{"rotating_sink_reopened_by_a_write_checks_rotation"};
+  fs::path const filename = directory / "app.log";
+  REQUIRE(fs::create_directory(directory));
+
+  uint64_t const day_ns{86'400ull * 1'000'000'000ull};
+  uint64_t const day_one{1'767'225'600ull * 1'000'000'000ull}; // 2026-01-01 00:00:00 UTC
+  uint64_t const day_five{day_one + 4u * day_ns};
+
+  {
+    RotatingFileSinkConfig config;
+    config.set_open_mode('a');
+    config.set_timezone(Timezone::GmtTime);
+    config.set_rotation_naming_scheme(RotatingFileSinkConfig::RotationNamingScheme::Date);
+    config.set_rotation_frequency_and_interval('H', 1);
+    std::chrono::system_clock::time_point const start_time{
+      std::chrono::duration_cast<std::chrono::system_clock::duration>(std::chrono::nanoseconds{day_one})};
+    RotatingFileSink sink{filename, config, FileEventNotifier{}, start_time};
+
+    write_log_statement(sink, day_one, "day one\n");
+    sink.flush_sink(SinkFlushReason::Explicit);
+
+    REQUIRE(fs::remove(filename));
+    REQUIRE(fs::remove(directory));
+    write_log_statement(sink, day_one + 1u, "unlinked\n");
+    CHECK_THROWS_AS(sink.flush_sink(SinkFlushReason::Explicit), QuillError);
+    REQUIRE(fs::create_directory(directory));
+
+    write_log_statement(sink, day_five, "day five 0\n");
+    write_log_statement(sink, day_five + 1u, "day five 1\n");
+    sink.flush_sink(SinkFlushReason::Explicit);
+  }
+
+  size_t file_count{0};
+  for (auto const& entry : fs::directory_iterator(directory))
+  {
+    (void)entry;
+    ++file_count;
+  }
+
+  CHECK_EQ(file_count, 1u);
+  CHECK_EQ(read_file_bytes(filename), "day five 0\nday five 1\n");
+  fs::remove_all(directory);
+#endif
+}
+
+/***/
+TEST_CASE("rotating_sink_reopened_by_a_write_names_the_backup_of_the_new_file")
+{
+#if defined(_WIN32) || defined(QUILL_NO_EXCEPTIONS)
+  return;
+#else
+  // The replaced file already holds records when a write opens it again. The size rotation of that
+  // write names the backup after the reopen, not after the removed file
+  fs::path const directory{"rotating_sink_reopened_by_a_write_names_the_backup"};
+  fs::path const filename = directory / "app.log";
+  REQUIRE(fs::create_directory(directory));
+
+  uint64_t const day_ns{86'400ull * 1'000'000'000ull};
+  uint64_t const day_one{1'767'225'600ull * 1'000'000'000ull}; // 2026-01-01 00:00:00 UTC
+  uint64_t const day_two{day_one + day_ns};
+
+  {
+    RotatingFileSinkConfig config;
+    config.set_open_mode('a');
+    config.set_timezone(Timezone::GmtTime);
+    config.set_rotation_naming_scheme(RotatingFileSinkConfig::RotationNamingScheme::Date);
+    config.set_rotation_max_file_size(512);
+    std::chrono::system_clock::time_point const start_time{
+      std::chrono::duration_cast<std::chrono::system_clock::duration>(std::chrono::nanoseconds{day_one})};
+    RotatingFileSink sink{filename, config, FileEventNotifier{}, start_time};
+
+    write_log_statement(sink, day_one, "day one\n");
+    sink.flush_sink(SinkFlushReason::Explicit);
+
+    REQUIRE(fs::remove(filename));
+    REQUIRE(fs::remove(directory));
+    write_log_statement(sink, day_one + 1u, "unlinked\n");
+    CHECK_THROWS_AS(sink.flush_sink(SinkFlushReason::Explicit), QuillError);
+    REQUIRE(fs::create_directory(directory));
+    testing::create_file(filename, std::string(500, 'x'));
+
+    write_log_statement(sink, day_two, std::string(29, 'y') + "\n");
+    sink.flush_sink(SinkFlushReason::Explicit);
+  }
+
+  CHECK_EQ(read_file_bytes(directory / "app.20260102.log"), std::string(500, 'x'));
+  CHECK_EQ(read_file_bytes(filename), std::string(29, 'y') + "\n");
+  fs::remove_all(directory);
+#endif
+}
+
+/***/
 TEST_CASE("write_binary_passes_a_record_without_bytes_to_before_write")
 {
   fs::path const filename = "write_binary_passes_a_record_without_bytes_to_before_write.bin";
@@ -7260,6 +7574,57 @@ TEST_CASE("mktime_throws_for_a_time_that_cannot_be_represented")
   unrepresentable_time.tm_isdst = -1;
 
   REQUIRE_THROWS_AS(detail::mktime(&unrepresentable_time), QuillError);
+#endif
+}
+
+/***/
+TEST_CASE("rotating_sinks_that_fail_to_open_leave_stdout_and_stderr_open")
+{
+#if defined(_WIN32) || defined(QUILL_NO_EXCEPTIONS) || QUILL_HAS_FEATURE(thread_sanitizer) ||      \
+  defined(__SANITIZE_THREAD__)
+  // The check needs POSIX file descriptors and a fork, which is unsupported under TSan
+  return;
+#else
+  // StreamSink gives the file names stdout and stderr the streams of the process. The sinks are
+  // created in a child, so that a stream that they close does not hide the output of the test.
+  // What is buffered is written first, so that the child does not write it again
+  std::fflush(nullptr);
+  pid_t const child = fork();
+  REQUIRE_NE(child, -1);
+
+  if (child == 0)
+  {
+    FileEventNotifier failing_open;
+    failing_open.before_open = [](fs::path const&) { throw QuillError{"before_open failed"}; };
+
+    int thrown{0};
+
+    try
+    {
+      RotatingFileSink sink{"stdout", RotatingFileSinkConfig{}, failing_open};
+    }
+    catch (QuillError const&)
+    {
+      ++thrown;
+    }
+
+    try
+    {
+      RotatingJsonFileSink sink{"stderr", RotatingFileSinkConfig{}, failing_open};
+    }
+    catch (QuillError const&)
+    {
+      ++thrown;
+    }
+
+    bool const streams_open = (fcntl(STDOUT_FILENO, F_GETFD) != -1) && (fcntl(STDERR_FILENO, F_GETFD) != -1);
+    std::_Exit(((thrown == 2) && streams_open) ? EXIT_SUCCESS : EXIT_FAILURE);
+  }
+
+  int status{0};
+  REQUIRE_EQ(waitpid(child, &status, 0), child);
+  REQUIRE(WIFEXITED(status));
+  REQUIRE_EQ(WEXITSTATUS(status), EXIT_SUCCESS);
 #endif
 }
 

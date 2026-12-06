@@ -72,7 +72,7 @@
     {
       "name": "quill_bte",
       "repo_url": "https://github.com/pps83/quill.git",
-      "ref": "5fbeb10075383cee2a305f96560b97dddf1a7488",
+      "ref": "a76978660c007e14ed9281decfca8fca3827ab71",
       "target_dir": "third_party/quill_bte",
       "skip_update": true
     },

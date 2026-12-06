@@ -56,36 +56,62 @@ struct DecodedVariant
 {
   using variant_type = std::variant<Types...>;
 
-  /** Single rvalue conversion so `member = decoded` is unambiguous, e.g. in decode_members(). */
+  /** Single rvalue conversion so `element = decoded` is unambiguous, e.g. in the std::array codec. */
   operator variant_type() &&
   {
     if (QUILL_UNLIKELY(!value.has_value()))
     {
-      QUILL_THROW(QuillError{"Decoded std::variant is valueless_by_exception"});
+      // A valueless variant that cannot be copied is decoded without a value. When possible,
+      // use its default state so decoding the rest of the record can continue.
+      if constexpr (std::is_default_constructible_v<variant_type>)
+      {
+        return variant_type{};
+      }
+      else
+      {
+        QUILL_THROW(QuillError{"Decoded std::variant is valueless_by_exception"});
+      }
     }
 
     return std::move(*value);
   }
 
+  /**
+   * Used by decode_members(). A variant decoded without a value leaves the member with the value
+   * it was initialized with, which does not need a default constructible variant
+   */
+  void assign_to_member(variant_type& member) &&
+  {
+    if (QUILL_LIKELY(value.has_value()))
+    {
+      member = std::move(*value);
+    }
+  }
+
+  /**
+   * A decoded variant can be the key of a decoded map or set. It is ordered, compared and hashed
+   * as a std::variant, where a variant without a value comes first
+   */
+  friend bool operator<(DecodedVariant const& lhs, DecodedVariant const& rhs)
+  {
+    return lhs.value < rhs.value;
+  }
+
+  friend bool operator>(DecodedVariant const& lhs, DecodedVariant const& rhs)
+  {
+    return lhs.value > rhs.value;
+  }
+
+  friend bool operator==(DecodedVariant const& lhs, DecodedVariant const& rhs)
+  {
+    return lhs.value == rhs.value;
+  }
+
   std::optional<variant_type> value;
 };
 
-template <size_t Index, typename DecodedVariantType, typename DecodedType>
-QUILL_NODISCARD inline DecodedVariantType make_decoded_variant(DecodedType&& decoded_type)
-{
-  using StoredType = std::remove_reference_t<DecodedType>;
-  using VariantType = typename DecodedVariantType::variant_type;
-
-  if constexpr (std::is_move_constructible_v<StoredType>)
-  {
-    return DecodedVariantType{std::optional<VariantType>{std::in_place, std::in_place_index<Index>,
-                                                         std::forward<DecodedType>(decoded_type)}};
-  }
-  else
-  {
-    return DecodedVariantType{std::optional<VariantType>{std::in_place, std::in_place_index<Index>, decoded_type}};
-  }
-}
+template <typename... Types>
+inline constexpr bool assigns_decoded_member_v<DecodedVariant<Types...>, std::variant<Types...>>{true};
 
 } // namespace detail
 
@@ -139,7 +165,8 @@ private:
   {
     using OriginalType = detail::remove_cvref_t<std::variant_alternative_t<Index, VariantType>>;
     auto decoded_value = detail::decode_element<OriginalType>(buffer);
-    return detail::make_decoded_variant<Index, DecodedVariantType>(std::move(decoded_value));
+    return DecodedVariantType{std::optional<DecodedVariantValueType>{
+      std::in_place, std::in_place_index<Index>, detail::move_if_movable(decoded_value)}};
   }
 
   template <size_t... Indices>
@@ -291,6 +318,16 @@ public:
     }
 
     return _underlying.format(*decoded_variant.value, ctx);
+  }
+};
+
+/** Hashes a decoded variant, the key of a decoded unordered map or set, as a std::variant */
+template <typename... Types>
+struct std::hash<quill::detail::DecodedVariant<Types...>>
+{
+  size_t operator()(quill::detail::DecodedVariant<Types...> const& decoded_variant) const
+  {
+    return std::hash<std::optional<std::variant<Types...>>>{}(decoded_variant.value);
   }
 };
 

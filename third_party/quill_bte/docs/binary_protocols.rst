@@ -135,8 +135,8 @@ Use it for network, sensor or market data feeds you want to replay.
 - A custom ``write_binary(BinaryRecord const&)`` can frame or forward the payload using its timestamp, thread,
   logger and call-site metadata. ``StreamSink`` writes bytes to its stream. The default callback, JSON sinks
   and ``ConsoleSink`` ignore them, so those sinks may coexist with a binary file sink. Ignored payloads do
-  not count toward ``RotatingJsonFileSink`` size rotation, but the record's timestamp can still trigger a
-  time-based rotation.
+  not count toward the size rotation of ``RotatingJsonFileSink`` or ``RotatingSink<LogfmtFileSink>``, but
+  the record's timestamp can still trigger a time-based rotation.
 
 Use a dedicated logger and file sink to keep text out of a binary recording. A full dropping queue loses
 binary records just like logs. Choose a blocking queue (the default) when the recording must be complete.
@@ -251,7 +251,8 @@ use nanoseconds.
 
 - The default file mode appends. For a non-empty file, byte order, timestamp precision, snapshot length and
   link type must match its existing header or construction throws ``QuillError``. The sink rechecks on every
-  later open, including after file removal, and stays closed on mismatch.
+  later open, including after file removal, and stays closed on mismatch. In ``QUILL_NO_EXCEPTIONS`` builds a
+  mismatch, at construction or on a later open, invokes Quill's fatal error path instead.
 - Writers sharing a filename must agree on its pcap header, including link type, or creation throws ``QuillError``.
 - For truncated input, ``write_packet(packet, captured_size, original_size, timestamp_ns)`` records both sizes.
 - A timestamp or size outside the pcap record field range throws ``QuillError``.

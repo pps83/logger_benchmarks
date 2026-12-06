@@ -1065,6 +1065,19 @@ TEST_CASE("pattern_suffix_newline_trimming")
     "Message with trailing newline\n|"; // Original \n preserved, custom | added
 
   REQUIRE_EQ(formatted_string_custom, expected_string_custom);
+
+  // An empty message is a new line, and a message that ends with new lines keeps them, also with
+  // named args and an MDC, which a pattern of %(message) alone does not write
+  REQUIRE_EQ(fmtquill::to_string(formatter_newline.format(
+               ts, thread_id, thread_name, process_id, logger_name, "INFO", "I", macro_metadata,
+               &named_args, std::string_view{}, std::string_view{})),
+             std::string{"\n"});
+
+  std::vector<std::pair<std::string, std::string>> const populated_named_args{{"key", "value"}};
+  REQUIRE_EQ(fmtquill::to_string(formatter_newline.format(
+               ts, thread_id, thread_name, process_id, logger_name, "INFO", "I", macro_metadata,
+               &populated_named_args, std::string_view{"a\n\n"}, std::string_view{" [request_id: 7]"})),
+             std::string{"a\n\n"});
 }
 
 TEST_CASE("pattern_suffix_multiline_with_custom_suffix")
@@ -1388,6 +1401,139 @@ TEST_CASE("pattern_format_specifiers_pad_past_the_buffer_capacity")
              std::string(589, ' ') + "test_logger|hello" + std::string(695, '_') + "|\n");
 }
 
+TEST_CASE("pattern_format_specifiers_fmt_grows_the_buffer_before_a_field")
+{
+  // A fill of more than one byte is written by fmt, which grows the buffer past its inline size,
+  // and the literal and the message after it are written in the grown buffer
+  PatternFormatter formatter{PatternFormatterOptions{"%(logger:\xe7\x95\x8c^600)|%(message)",
+                                                     "%H:%M:%S.%Qns", Timezone::GmtTime, false}};
+
+  uint64_t const ts{1579815761000023000};
+  char const* thread_id = "31341";
+  std::string const logger_name = "test_logger";
+  MacroMetadata macro_metadata{
+    __FILE__ ":" QUILL_STRINGIFY(__LINE__), __func__, "{}", nullptr, LogLevel::Info, MacroMetadata::Event::Log};
+  std::vector<std::pair<std::string, std::string>> named_args;
+  std::string const message(700, 'm');
+
+  auto const& formatted_buffer =
+    formatter.format(ts, thread_id, thread_name, process_id, logger_name, "INFO", "I",
+                     macro_metadata, &named_args, message, std::string_view{});
+
+  REQUIRE_EQ(fmtquill::to_string(formatted_buffer),
+             fmtquill::format("{:\xe7\x95\x8c^600}|", logger_name) + message + "\n");
+}
+
+TEST_CASE("pattern_message_left_out_takes_no_room")
+{
+  // A large message that the pattern leaves out does not make the formatter grow its buffer: the
+  // statement stays in the formatter's inline buffer
+  PatternFormatter formatter{PatternFormatterOptions{"%(log_level)", "%H:%M:%S.%Qns", Timezone::GmtTime, false}};
+
+  uint64_t const ts{1579815761000023000};
+  char const* thread_id = "31341";
+  std::string const logger_name = "test_logger";
+  MacroMetadata macro_metadata{
+    __FILE__ ":" QUILL_STRINGIFY(__LINE__), __func__, "{}", nullptr, LogLevel::Info, MacroMetadata::Event::Log};
+  std::vector<std::pair<std::string, std::string>> named_args;
+  std::string const message(1024 * 1024, 'x');
+
+  auto const& formatted_buffer =
+    formatter.format(ts, thread_id, thread_name, process_id, logger_name, "INFO", "I",
+                     macro_metadata, &named_args, message, std::string_view{});
+
+  REQUIRE_EQ(fmtquill::to_string(formatted_buffer), "INFO\n");
+
+  auto const formatter_begin = reinterpret_cast<uintptr_t>(&formatter);
+  auto const statement_begin = reinterpret_cast<uintptr_t>(formatted_buffer.data());
+  REQUIRE_GE(statement_begin, formatter_begin);
+  REQUIRE_LT(statement_begin, formatter_begin + sizeof(formatter));
+}
+
+TEST_CASE("pattern_truncated_message_takes_no_room")
+{
+  // A large message that the pattern truncates does not make the formatter grow its buffer: fmt
+  // writes the truncated message nearly up to the capacity of the formatter's inline buffer, and
+  // the statement stays there
+  PatternFormatter formatter{PatternFormatterOptions{"%(message:.500)", "%H:%M:%S.%Qns", Timezone::GmtTime, false}};
+
+  uint64_t const ts{1579815761000023000};
+  char const* thread_id = "31341";
+  std::string const logger_name = "test_logger";
+  MacroMetadata macro_metadata{
+    __FILE__ ":" QUILL_STRINGIFY(__LINE__), __func__, "{}", nullptr, LogLevel::Info, MacroMetadata::Event::Log};
+  std::vector<std::pair<std::string, std::string>> named_args;
+  std::string const message(1024 * 1024, 'x');
+
+  auto const& formatted_buffer =
+    formatter.format(ts, thread_id, thread_name, process_id, logger_name, "INFO", "I",
+                     macro_metadata, &named_args, message, std::string_view{});
+
+  REQUIRE_EQ(fmtquill::to_string(formatted_buffer), std::string(500, 'x') + "\n");
+
+  auto const formatter_begin = reinterpret_cast<uintptr_t>(&formatter);
+  auto const statement_begin = reinterpret_cast<uintptr_t>(formatted_buffer.data());
+  REQUIRE_GE(statement_begin, formatter_begin);
+  REQUIRE_LT(statement_begin, formatter_begin + sizeof(formatter));
+}
+
+TEST_CASE("pattern_literals_longer_than_a_fixed_size_copy")
+{
+  // Literals of up to 16 bytes are copied with one move of a fixed size, longer ones with memcpy
+  PatternFormatter formatter{PatternFormatterOptions{
+    "%(log_level)|%(logger)0123456789abcdef%(thread_id)0123456789abcdefg%(message) and a trailing "
+    "literal longer than sixteen bytes",
+    "%H:%M:%S.%Qns", Timezone::GmtTime, false}};
+
+  uint64_t const ts{1579815761000023000};
+  char const* thread_id = "31341";
+  std::string const logger_name = "test_logger";
+  MacroMetadata macro_metadata{
+    __FILE__ ":" QUILL_STRINGIFY(__LINE__), __func__, "hello", nullptr, LogLevel::Info, MacroMetadata::Event::Log};
+  std::vector<std::pair<std::string, std::string>> named_args;
+
+  auto const& formatted_buffer =
+    formatter.format(ts, thread_id, thread_name, process_id, logger_name, "INFO", "I",
+                     macro_metadata, &named_args, "hello", std::string_view{});
+
+  REQUIRE_EQ(fmtquill::to_string(formatted_buffer),
+             "INFO|test_logger0123456789abcdef313410123456789abcdefghello and a trailing literal "
+             "longer than sixteen bytes\n");
+}
+
+TEST_CASE("pattern_multi_line_message_past_the_buffer_capacity")
+{
+  // Each line of the message is formatted after the lines before it, and the buffer grows while
+  // it holds them
+  PatternFormatter formatter{PatternFormatterOptions{
+    "%(time) [%(thread_id)] %(logger:<14) %(message)", "%H:%M:%S.%Qns", Timezone::GmtTime, true}};
+
+  uint64_t const ts{1579815761000023000};
+  char const* thread_id = "31341";
+  std::string const logger_name = "test_logger";
+  MacroMetadata macro_metadata{
+    __FILE__ ":" QUILL_STRINGIFY(__LINE__), __func__, "{}", nullptr, LogLevel::Info, MacroMetadata::Event::Log};
+  std::vector<std::pair<std::string, std::string>> named_args;
+
+  std::string message;
+  std::string expected_string;
+
+  for (size_t line = 0; line < 40; ++line)
+  {
+    std::string const text =
+      "line " + std::to_string(line) + " of a request that is logged in parts";
+    message += text + "\n";
+    expected_string += "21:42:41.000023000 [31341] test_logger    " + text + "\n";
+  }
+
+  auto const& formatted_buffer =
+    formatter.format(ts, thread_id, thread_name, process_id, logger_name, "INFO", "I",
+                     macro_metadata, &named_args, message, std::string_view{});
+
+  REQUIRE_GT(expected_string.size(), size_t{512});
+  REQUIRE_EQ(fmtquill::to_string(formatted_buffer), expected_string);
+}
+
 TEST_CASE("pattern_format_specifiers_truncate_to_precision")
 {
   // ASCII values are truncated to the precision without fmt; a value with other characters in its
@@ -1464,6 +1610,145 @@ TEST_CASE("pattern_with_literal_braces")
                                                              Timezone::GmtTime, false}),
                     quill::QuillError);
 #endif
+}
+
+TEST_CASE("pattern_padded_timestamp")
+{
+  // A timestamp with format specs is formatted on its own and then padded, while one without them
+  // is written straight into the statement
+  PatternFormatter formatter{
+    PatternFormatterOptions{"%(time:*>22)|%(message)", "%H:%M:%S.%Qns", Timezone::GmtTime, false}};
+
+  uint64_t const ts{1579815761000023000};
+  char const* thread_id = "31341";
+  std::string const logger_name = "test_logger";
+  MacroMetadata macro_metadata{
+    __FILE__ ":" QUILL_STRINGIFY(__LINE__), __func__, "hello", nullptr, LogLevel::Info, MacroMetadata::Event::Log};
+  std::vector<std::pair<std::string, std::string>> named_args;
+
+  auto const& formatted_buffer =
+    formatter.format(ts, thread_id, thread_name, process_id, logger_name, "INFO", "I",
+                     macro_metadata, &named_args, "hello", std::string_view{});
+
+  REQUIRE_EQ(fmtquill::to_string(formatted_buffer), "****21:42:41.000023000|hello\n");
+}
+
+TEST_CASE("pattern_truncated_timestamp")
+{
+  // A timestamp truncated to a precision is written by fmt
+  PatternFormatter formatter{
+    PatternFormatterOptions{"%(time:.8)|%(message)", "%H:%M:%S.%Qns", Timezone::GmtTime, false}};
+
+  uint64_t const ts{1579815761000023000};
+  char const* thread_id = "31341";
+  std::string const logger_name = "test_logger";
+  MacroMetadata macro_metadata{
+    __FILE__ ":" QUILL_STRINGIFY(__LINE__), __func__, "hello", nullptr, LogLevel::Info, MacroMetadata::Event::Log};
+  std::vector<std::pair<std::string, std::string>> named_args;
+
+  auto const& formatted_buffer =
+    formatter.format(ts, thread_id, thread_name, process_id, logger_name, "INFO", "I",
+                     macro_metadata, &named_args, "hello", std::string_view{});
+
+  REQUIRE_EQ(fmtquill::to_string(formatted_buffer), "21:42:41|hello\n");
+}
+
+TEST_CASE("pattern_timestamp_after_a_truncated_message")
+{
+  // fmt writes the truncated message nearly up to the capacity of the formatter's inline buffer,
+  // and the timestamp after it, which is written straight into the statement, gets its room again
+  PatternFormatter formatter{PatternFormatterOptions{
+    "%(message:.490)|%(time)", "%Y-%m-%dT%H:%M:%S.%QnsZ", Timezone::GmtTime, false}};
+
+  uint64_t const ts{1579815761000023000};
+  char const* thread_id = "31341";
+  std::string const logger_name = "test_logger";
+  MacroMetadata macro_metadata{
+    __FILE__ ":" QUILL_STRINGIFY(__LINE__), __func__, "{}", nullptr, LogLevel::Info, MacroMetadata::Event::Log};
+  std::vector<std::pair<std::string, std::string>> named_args;
+  std::string const message(1000, 'x');
+
+  auto const& formatted_buffer =
+    formatter.format(ts, thread_id, thread_name, process_id, logger_name, "INFO", "I",
+                     macro_metadata, &named_args, message, std::string_view{});
+
+  REQUIRE_EQ(fmtquill::to_string(formatted_buffer),
+             std::string(490, 'x') + "|2020-01-23T21:42:41.000023000Z\n");
+}
+
+TEST_CASE("pattern_format_specifiers_pad_values_with_non_ascii_last_bytes")
+{
+  // The bytes after the last whole word of a value are checked in one word, which can overlap the
+  // word before it, and a value shorter than 4 bytes is checked byte by byte. A value of 8 bytes or
+  // more, 4 to 7 or fewer than 4 whose only non-ASCII bytes are at its end still goes through fmt
+  PatternFormatter formatter{PatternFormatterOptions{
+    "|%(logger:<12)|%(thread_name:*^9)|%(log_level:<5)|%(message)|", "%H:%M:%S.%Qns", Timezone::GmtTime, false}};
+
+  uint64_t const ts{1579815761000023000};
+  char const* thread_id = "31341";
+  MacroMetadata macro_metadata{
+    __FILE__ ":" QUILL_STRINGIFY(__LINE__), __func__, "hello", nullptr, LogLevel::Info, MacroMetadata::Event::Log};
+  std::vector<std::pair<std::string, std::string>> named_args;
+
+  std::string const logger_name = "abcdefgh\xc3\xa9";
+  std::string const thread_name_short = "abcd\xc3\xa9";
+  std::string const log_level = "a\xc3\xa9";
+  auto const& formatted_buffer =
+    formatter.format(ts, thread_id, thread_name_short, process_id, logger_name, log_level, "I",
+                     macro_metadata, &named_args, "hello", std::string_view{});
+
+  REQUIRE_EQ(fmtquill::to_string(formatted_buffer),
+             fmtquill::format("|{:<12}|{:*^9}|{:<5}|hello|\n", logger_name, thread_name_short, log_level));
+  REQUIRE_EQ(fmtquill::to_string(formatted_buffer),
+             std::string{"|abcdefgh\xc3\xa9   |**abcd\xc3\xa9**|a\xc3\xa9   |hello|\n"});
+}
+
+TEST_CASE("pattern_starting_with_time_and_ending_with_message")
+{
+  // A leading %(time) and a trailing %(message) are written before and after the other parts
+  uint64_t const ts{1579815761000023000};
+  char const* thread_id = "31341";
+  std::string const logger_name = "test_logger";
+  MacroMetadata macro_metadata{
+    __FILE__ ":" QUILL_STRINGIFY(__LINE__), __func__, "{}", nullptr, LogLevel::Info, MacroMetadata::Event::Log};
+  std::vector<std::pair<std::string, std::string>> named_args;
+
+  auto format = [&](char const* pattern, std::string_view message, std::string_view mdc = {})
+  {
+    PatternFormatter formatter{PatternFormatterOptions{pattern, "%H:%M:%S.%Qns", Timezone::GmtTime, false}};
+    auto const& formatted_buffer = formatter.format(ts, thread_id, thread_name, process_id, logger_name,
+                                                    "INFO", "I", macro_metadata, &named_args, message, mdc);
+    return fmtquill::to_string(formatted_buffer);
+  };
+
+  REQUIRE_EQ(format("%(time)%(message)", "hello"), std::string{"21:42:41.000023000hello\n"});
+  REQUIRE_EQ(format("%(time)%(message)", ""), std::string{"21:42:41.000023000\n"});
+  REQUIRE_EQ(format("%(time) [%(logger)] %(message)", "hello"),
+             std::string{"21:42:41.000023000 [test_logger] hello\n"});
+  REQUIRE_EQ(format("%(time)", "hello"), std::string{"21:42:41.000023000\n"});
+  REQUIRE_EQ(format("%(message)", "hello"), std::string{"hello\n"});
+  REQUIRE_EQ(format("%(message)", ""), std::string{"\n"});
+
+  // A trailing %(message)%(mdc), as in the default pattern, is written after the other parts too
+  REQUIRE_EQ(format("%(time) %(message)%(mdc)", "hello", " [request_id: 7]"),
+             std::string{"21:42:41.000023000 hello [request_id: 7]\n"});
+  REQUIRE_EQ(format("%(time) %(message)%(mdc)", "hello"), std::string{"21:42:41.000023000 hello\n"});
+  REQUIRE_EQ(format("%(message)%(mdc)|", "", " [request_id: 7]"), std::string{" [request_id: 7]|\n"});
+  REQUIRE_EQ(format("%(message) %(mdc)", "hello", "[request_id: 7]"), std::string{"hello [request_id: 7]\n"});
+  REQUIRE_EQ(format("%(message:<7)%(mdc)", "hello", "[request_id: 7]"), std::string{"hello  [request_id: 7]\n"});
+  REQUIRE_EQ(format("%(message)%(mdc:>5.2)", "M", "abcd"), std::string{"M   ab\n"});
+
+  // A literal before %(time), format specs, or another attribute at an end keep the part in the loop
+  REQUIRE_EQ(format("[%(time)] %(message)", "hello"), std::string{"[21:42:41.000023000] hello\n"});
+  REQUIRE_EQ(format("%(time:>20) %(message:<7)|", "hello"), std::string{"  21:42:41.000023000 hello  |\n"});
+  REQUIRE_EQ(format("%(message) %(logger)", "hello"), std::string{"hello test_logger\n"});
+
+  // A message longer than the formatter's initial buffer, after a value that fmt writes
+  std::string const long_message(2000, 'x');
+  REQUIRE_EQ(format("%(time) %(logger:*^15.11) %(message)", long_message),
+             "21:42:41.000023000 **test_logger** " + long_message + "\n");
+  REQUIRE_EQ(format("%(time) %(logger:*^15.11) %(message)%(mdc)", long_message, long_message),
+             "21:42:41.000023000 **test_logger** " + long_message + long_message + "\n");
 }
 
 TEST_SUITE_END();

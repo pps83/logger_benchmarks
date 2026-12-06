@@ -6,9 +6,12 @@
 #include "quill/bundled/fmt/format.h"
 
 #include <cstdlib>
+#include <memory>
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <vector>
 
 TEST_SUITE_BEGIN("DynamicFormatArgStore");
 
@@ -70,6 +73,20 @@ struct NonConstFormatterConvertibleToString
 {
   // The formatter below takes a non-const reference, the stored value must still be formatted with it
   operator std::string() const { return "converted"; }
+};
+
+/** Without a formatter, formatted through its conversion to std::string */
+struct DerivedFromString : std::string
+{
+  using std::string::string;
+};
+
+/** The declared vector copy constructor cannot copy its elements */
+struct RvalueStringBatch
+{
+  operator std::string() && { return static_cast<std::string&&>(*parts.front()); }
+
+  std::vector<std::unique_ptr<std::string>> parts;
 };
 
 /** Lives in a buffer, as the object of a DeferredFormatCodec lives in the frontend queue */
@@ -203,19 +220,13 @@ TEST_CASE("dynamic_format_arg_store_formats_a_queued_object_where_it_is")
   REQUIRE_EQ(result, std::string{"queued 8"});
   REQUIRE_EQ(QueuedValue::copies, 0);
 
-  // The record of the object was not consumed: the object stays alive
+  // clear() releases the arguments and destroys the queued object
   store.clear();
   REQUIRE_FALSE(store.has_custom_type());
-  REQUIRE_EQ(QueuedValue::destructions, 0);
-
-  // The record is consumed
-  store.defer_destruction(object);
-  store.push_back_queued(*object);
-  store.clear(true);
   REQUIRE_EQ(QueuedValue::destructions, 1);
 
   // Nothing is left to destroy
-  store.clear(true);
+  store.clear();
   REQUIRE_EQ(QueuedValue::destructions, 1);
 }
 
@@ -234,6 +245,34 @@ TEST_CASE("dynamic_format_arg_store_converts_a_queued_object_without_a_formatter
     "{}", fmtquill::basic_format_args<fmtquill::format_context>{store.data(), store.size()});
 
   REQUIRE_EQ(result, std::string{"converted"});
+
+  // An object derived from std::string is stored as a copy of its string base, so the object,
+  // which its destructor still sees, keeps its text
+  store.clear();
+  DerivedFromString derived{"a queued string too long for the small string buffer"};
+  store.push_back_queued(derived);
+
+  REQUIRE_EQ(static_cast<std::string const&>(derived),
+             std::string{"a queued string too long for the small string buffer"});
+
+  std::string const derived_result = fmtquill::vformat(
+    "{}", fmtquill::basic_format_args<fmtquill::format_context>{store.data(), store.size()});
+
+  REQUIRE_EQ(derived_result, std::string{"a queued string too long for the small string buffer"});
+}
+
+TEST_CASE("dynamic_format_arg_store_converts_a_queued_rvalue_with_move_only_elements")
+{
+  DynamicFormatArgStore store;
+  RvalueStringBatch batch;
+  batch.parts.push_back(std::make_unique<std::string>("batch ready"));
+
+  store.push_back_queued(batch);
+
+  std::string const result = fmtquill::vformat(
+    "{}", fmtquill::basic_format_args<fmtquill::format_context>{store.data(), store.size()});
+
+  REQUIRE_EQ(result, "batch ready");
 }
 
 TEST_SUITE_END();

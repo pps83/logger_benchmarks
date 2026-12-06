@@ -32,7 +32,7 @@ Include one header per type that occurs in the argument, nested types included:
 | owns its data (numbers, `std::string`, containers of values) | `DeferredFormatCodec<T>` | a copy of the object, or a move of an rvalue |
 | has a pointer, reference, `std::string_view` or iterator member, reads shared state when formatted, or cannot be copied | `DirectFormatCodec<T>` | formats on the calling thread |
 | is large and only a few members are printed | `MemberwiseCodec<T, &T::a, &T::b>` (`quill/MemberwiseCodec.h`); `T` default constructible | a copy of those members |
-| has only `operator<<` | `QUILL_LOGGABLE_DEFERRED_FORMAT(T)` or `QUILL_LOGGABLE_DIRECT_FORMAT(T)` at global scope | as the first two rows; stream formatting is the slowest |
+| has only `operator<<` | `QUILL_LOGGABLE_DEFERRED_FORMAT(T)` or `QUILL_LOGGABLE_DIRECT_FORMAT(T)` at global scope; `T` may have commas, e.g. `ns::Pair<int, int>` | as the first two rows; stream formatting is the slowest |
 | is logged rarely | no codec: `LOG_INFO(logger, "{}", to_string(obj))` | a string built on the caller |
 
 ```cpp
@@ -138,6 +138,9 @@ int main()
   `std::shared_ptr` member keeps the pointee alive but not unchanged.
 - `MemberwiseCodec`: a member that decodes to another type, such as `std::vector<std::string>`,
   cannot be assigned back and needs a hand-written codec.
+- A decoder should not throw: after reading the whole argument, catch and store a fallback. If it
+  cannot read the whole argument, let the exception propagate: the backend reports it and skips the
+  record, and the record's objects not decoded yet leak, by design.
 - Hand-written codecs, a private default constructor and the exception contract:
   [Recipes](https://quillcpp.readthedocs.io/en/latest/recipes.html#logging-user-defined-types).
 

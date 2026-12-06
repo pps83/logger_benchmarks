@@ -154,7 +154,8 @@ its header and arguments such as the full contents of a ``std::string``. See :re
 oversized records, full queues and the backend-thread exception to blocking.
 
 Reduce the backend's transit-event capacity and limits too. ``BackendOptions::transit_events_hard_limit``
-counts events per producer, regardless of formatted message size.
+counts events per producer, regardless of formatted message size. Each ``FileSink`` also holds a 256 KiB
+write buffer, which ``FileSinkConfig::set_write_buffer_size()`` can make smaller.
 
 .. literalinclude:: snippets/quill_docs_small_footprint.cpp
    :language: cpp
@@ -185,6 +186,11 @@ The backend thread consumes too much CPU
 Check :cpp:member:`BackendOptions::sleep_duration`. Zero with the default idle policy busy-waits on a core.
 Increase the sleep duration to reduce CPU use at the cost of write latency. See :ref:`backend_options:idle waits`
 for :cpp:member:`BackendOptions::spin_wait_duration` and explicit wake-ups.
+
+Each process that logs runs its own backend, and an idle backend still wakes once per ``sleep_duration``. A hundred
+or more backends that share a core, for example many processes pinned to the same CPU, can keep it busy with these
+wake-ups alone and delay each other's writes. Give :cpp:member:`BackendOptions::cpu_affinity` several cores, so the
+operating system can move the backends between them, or raise ``sleep_duration`` to a few milliseconds.
 
 Logging drains the battery of a mobile device
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -300,11 +306,11 @@ My log messages are not appearing
 Call ``quill::Backend::start()`` early in ``main()`` so the worker can process queued records. ``simple_logger()``
 starts it automatically.
 
-I see ``LOG_INFO`` macro conflicts with syslog.h or systemd headers
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+I see ``LOG_INFO`` macro conflicts with syslog.h, SyslogSink or SystemdSink
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-``<syslog.h>`` and ``<systemd/sd-journal.h>`` define names such as ``LOG_INFO`` and ``LOG_WARNING``. See
-:ref:`sink_types:syslogsink` for header isolation and prefixed macros.
+``<syslog.h>``, which ``SyslogSink.h`` and ``SystemdSink.h`` include, defines names such as ``LOG_INFO`` and
+``LOG_WARNING``. See :ref:`sink_types:syslogsink` for header isolation and prefixed macros.
 
 GCC warns about log statements without arguments in strict C++17 mode
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

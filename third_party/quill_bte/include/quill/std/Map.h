@@ -129,6 +129,8 @@ struct Codec<MapType<Key, T, Compare, Allocator>,
 
       using ReboundAllocator =
         typename std::allocator_traits<Allocator>::template rebind_alloc<std::pair<ReturnKeyType const, ReturnValueType>>;
+      // Rebuild for container formatting with a default comparator and allocator.
+      // The decoded keys must preserve the frontend's ordering and equivalence.
       MapType<ReturnKeyType, ReturnValueType, ReboundCompare, ReboundAllocator> arg;
 
       size_t const number_of_elements = Codec<size_t>::decode_arg(buffer);
@@ -138,22 +140,7 @@ struct Codec<MapType<Key, T, Compare, Allocator>,
         auto key = Codec<Key>::decode_arg(buffer);
         auto value = Codec<T>::decode_arg(buffer);
 
-        if constexpr (std::is_move_constructible_v<ReturnKeyType> && std::is_move_constructible_v<ReturnValueType>)
-        {
-          arg.insert({std::move(key), std::move(value)});
-        }
-        else if constexpr (std::is_move_constructible_v<ReturnKeyType>)
-        {
-          arg.insert({std::move(key), value});
-        }
-        else if constexpr (std::is_move_constructible_v<ReturnValueType>)
-        {
-          arg.insert({key, std::move(value)});
-        }
-        else
-        {
-          arg.insert({key, value});
-        }
+        arg.insert({detail::move_if_movable(key), detail::move_if_movable(value)});
       }
 
       return arg;

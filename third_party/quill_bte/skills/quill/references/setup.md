@@ -11,8 +11,11 @@ thread library; it does not set the C++ standard of your target.
 | FetchContent | `include(FetchContent)`, `FetchContent_Declare(quill GIT_REPOSITORY https://github.com/odygrd/quill.git GIT_TAG v14.0.0)`, `FetchContent_MakeAvailable(quill)` |
 | an installed package: vcpkg, Conan, Homebrew, conda-forge, `make install` | `find_package(quill 14 REQUIRED)`; without the version an older package can be found |
 
-Then `target_link_libraries(app PRIVATE quill::quill)`. Meson, Bazel and the other package
-managers: [Installing](https://quillcpp.readthedocs.io/en/latest/installing.html). On Windows:
+Then `target_link_libraries(app PRIVATE quill::quill)`. For Bazel targets that need `libatomic`
+for 64-bit atomics, such as ARMv5, pass `--@quill//:link_libatomic`. CMake and Meson detect it
+automatically. [Installation guide](https://quillcpp.readthedocs.io/en/latest/installing.html).
+
+On Windows:
 
 - The setup headers include `<windows.h>` with `WIN32_LEAN_AND_MEAN` and `NOMINMAX`, the logging
   headers do not: a setup source that needs more of the Windows API includes `<windows.h>` first.
@@ -76,7 +79,7 @@ same name, set `ON` before adding Quill. The first two may also be set for singl
 | Definition | Effect |
 |---|---|
 | `QUILL_COMPILE_ACTIVE_LOG_LEVEL=QUILL_COMPILE_ACTIVE_LOG_LEVEL_<LEVEL>` | removes the `LOG_<LEVEL>` macros below `<LEVEL>` and their arguments from the binary; `LOG_DYNAMIC` and `quill::info()` calls stay |
-| `QUILL_DISABLE_NON_PREFIXED_MACROS` | only `QUILL_LOG_*` names exist; needed next to `<syslog.h>`, `<systemd/sd-journal.h>` or a library that defines `LOG_INFO` |
+| `QUILL_DISABLE_NON_PREFIXED_MACROS` | only `QUILL_LOG_*` names exist; needed next to `<syslog.h>` (included by `SyslogSink.h` and `SystemdSink.h`) or a library that defines `LOG_INFO` |
 | `QUILL_NO_EXCEPTIONS` | for `-fno-exceptions` (MSVC: `/EHs-c- /D_HAS_EXCEPTIONS=0` in place of `/EHsc`): what would throw `QuillError` prints and aborts, an invalid format string included; an I/O error of a sink on the backend thread goes to `error_notifier` and the backend continues |
 | `QUILL_DISABLE_FUNCTION_NAME`, `QUILL_DISABLE_FILE_INFO` | no function names, no file names and line numbers in the binary |
 | `QUILL_DETAILED_FUNCTION_NAME` | `%(caller_function)` of the macros gets the full signature |

@@ -272,6 +272,7 @@ Logging Strings Without Additional Copy
 ---------------------------------------
 Use ``quill::utility::StringRef`` to skip the default deep copy for an immutable string that stays valid
 until the backend reads it, such as a literal or static string.
+Pass a temporary ``std::string`` directly to the logging call so Quill copies it.
 
 .. code:: cpp
 
@@ -480,13 +481,15 @@ does not run, so it can retain resources. Constructors and destructors used by `
 return normally. ``DirectFormatCodec`` formats during size calculation, so a throwing formatter fails the
 call before anything is queued.
 
-A custom decoder must consume its entire payload without throwing. Records carry no byte length for
-skipping a failed decoder. Catch recoverable errors and supply a fallback value where possible.
+A custom decoder should consume its entire payload without throwing. Catch recoverable errors and supply a
+fallback value where possible.
 
-If a decoder throws (e.g. allocating a ``std::vector`` fails), the backend retries the same record. A top-level
-deferred argument is formatted in place and survives until formatting completes. A deferred element already
-moved out of a ``std::vector``, ``std::optional``, ``std::pair``, ``std::tuple`` or ``std::variant`` has been
-destroyed in the queue. A retry would read that destroyed object.
+If decoding a record throws (e.g. a custom decoder, or allocating a ``std::vector`` fails), the backend reports
+the exception through ``BackendOptions::error_notifier`` and skips the record. Objects of the record that were
+not decoded yet, such as a later ``DeferredFormatCodec`` argument, are not destroyed, and what they own leaks.
+This is by design: decoders are not expected to throw, and Quill does not track queued objects to release them.
+A ``set_mdc()`` or ``erase_mdc()`` call that fails after its arguments are decoded is reported and not
+retried either, see :doc:`mdc`.
 
 No Logging Inside a Codec
 ~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -770,6 +773,7 @@ Include ``quill/HelperMacros.h`` to generate a codec specialization for a stream
 
 - ``QUILL_LOGGABLE_DIRECT_FORMAT`` formats immediately for pointer members or other lifetime dependencies.
 - ``QUILL_LOGGABLE_DEFERRED_FORMAT`` copies a value-only type for backend formatting.
+- Both take a type with commas, such as a template: ``QUILL_LOGGABLE_DIRECT_FORMAT(ns::Pair<int, int>)``.
 
 .. code:: cpp
 

@@ -6,14 +6,17 @@
   #pragma GCC diagnostic ignored "-Woverloaded-virtual"
 #endif
 
+#include "misc/TestUtilities.h"
 #include "quill/core/Filesystem.h"
 #include "quill/core/QuillError.h"
 #include "quill/core/SinkManager.h"
 #include "quill/sinks/FileSink.h"
 #include "quill/sinks/NullSink.h"
 #include "quill/sinks/RotatingFileSink.h"
+#include <chrono>
 #include <cstdio>
 #include <fstream>
+#include <future>
 
 TEST_SUITE_BEGIN("SinkManager");
 
@@ -244,6 +247,11 @@ TEST_CASE("get_sink_finds_non_path_sink_names_while_a_file_sink_exists")
 
 #if !defined(QUILL_NO_EXCEPTIONS)
     REQUIRE_THROWS_AS((void)SinkManager::instance().get_file_sink(non_file_sink_path), QuillError);
+
+    // Nor by another spelling of its name, which only finds the sink of a file
+    std::string const other_spelling =
+      (non_file_sink_path.parent_path() / "." / non_file_sink_path.filename()).string();
+    REQUIRE_THROWS_AS((void)SinkManager::instance().get_sink(other_spelling), QuillError);
 #endif
   }
 
@@ -277,6 +285,76 @@ TEST_CASE("sink_with_virtual_base_can_be_created_and_retrieved")
 }
 
 /***/
+/***/
+TEST_CASE("file_sink_created_through_its_target_and_a_dangling_symlink_at_once_returns_same_sink")
+{
+#if !defined(_WIN32)
+  fs::path const base_dir = fs::path{"sink_manager_concurrent_symlink_dir"};
+  fs::path const target_path = base_dir / "target.log";
+  fs::path const symlink_path = base_dir / "current.log";
+
+  std::error_code ec;
+  fs::create_directories(base_dir, ec);
+  REQUIRE_FALSE(ec);
+
+  fs::create_symlink(target_path.filename(), symlink_path, ec);
+  if (ec)
+  {
+    fs::remove(base_dir, ec);
+    return;
+  }
+
+  {
+    FileSinkConfig overwrite_config;
+    overwrite_config.set_open_mode('w');
+
+    // The sink of the target waits before opening its file, while the target does not exist yet
+    std::promise<void> entered_open;
+    std::promise<void> release_open;
+    std::shared_future<void> const release_open_future = release_open.get_future().share();
+
+    FileEventNotifier notifier;
+    notifier.before_open = [&entered_open, release_open_future](fs::path const&)
+    {
+      entered_open.set_value();
+      release_open_future.wait();
+    };
+
+    auto target_sink_future = std::async(std::launch::async,
+                                         [&target_path, &overwrite_config, &notifier]()
+                                         {
+                                           return SinkManager::instance().create_or_get_sink<FileSink>(
+                                             target_path.string(), overwrite_config, notifier);
+                                         });
+
+    entered_open.get_future().wait();
+
+    // The symlink leads to the file being opened, so it waits for that sink instead of opening the
+    // file itself, which the target's sink would then truncate
+    auto symlink_sink_future = std::async(std::launch::async,
+                                          [&symlink_path, &overwrite_config]()
+                                          {
+                                            return SinkManager::instance().create_or_get_sink<FileSink>(
+                                              symlink_path.string(), overwrite_config);
+                                          });
+
+    CHECK_EQ(symlink_sink_future.wait_for(std::chrono::milliseconds{100}), std::future_status::timeout);
+    release_open.set_value();
+
+    std::shared_ptr<Sink> const target_sink = target_sink_future.get();
+    std::shared_ptr<Sink> const symlink_sink = symlink_sink_future.get();
+    REQUIRE_EQ(symlink_sink, target_sink);
+  }
+
+  REQUIRE_EQ(SinkManager::instance().cleanup_unused_sinks(), 1);
+
+  fs::remove(symlink_path, ec);
+  fs::remove(target_path, ec);
+  fs::remove(base_dir, ec);
+  REQUIRE_FALSE(ec);
+#endif
+}
+
 TEST_CASE("file_sink_retargeted_symlink_returns_sink_of_new_target")
 {
 #if !defined(_WIN32)
@@ -303,8 +381,11 @@ TEST_CASE("file_sink_retargeted_symlink_returns_sink_of_new_target")
   }
 
   {
+    FileSinkConfig config;
+    config.set_open_mode('w');
+
     std::shared_ptr<Sink> first_sink =
-      SinkManager::instance().create_or_get_sink<FileSink>(symlink_path.string(), FileSinkConfig{});
+      SinkManager::instance().create_or_get_sink<FileSink>(symlink_path.string(), config);
     REQUIRE(fs::exists(first_target));
 
     // The link now points to another file, so the same name must not return the old file's sink
@@ -318,15 +399,31 @@ TEST_CASE("file_sink_retargeted_symlink_returns_sink_of_new_target")
   #endif
 
     std::shared_ptr<Sink> second_sink =
-      SinkManager::instance().create_or_get_sink<FileSink>(symlink_path.string(), FileSinkConfig{});
+      SinkManager::instance().create_or_get_sink<FileSink>(symlink_path.string(), config);
     REQUIRE_NE(second_sink, first_sink);
+
+    LogRecord record;
+    record.log_statement = "second sink\n";
+    second_sink->write_log(record);
+    second_sink->flush_sink(SinkFlushReason::Explicit);
+    record.log_statement = "first sink\n";
+    first_sink->write_log(record);
+    first_sink->flush_sink(SinkFlushReason::Explicit);
+
+    std::string second_message;
+    std::getline(std::ifstream{second_target}, second_message);
+    CHECK(second_message == "second sink");
+
+    std::string first_message;
+    std::getline(std::ifstream{first_target}, first_message);
+    CHECK(first_message == "first sink");
 
     // Replacing the link with a regular file at the same path is another file again
     fs::remove(symlink_path, ec);
     std::ofstream{symlink_path}.close();
 
     std::shared_ptr<Sink> third_sink =
-      SinkManager::instance().create_or_get_sink<FileSink>(symlink_path.string(), FileSinkConfig{});
+      SinkManager::instance().create_or_get_sink<FileSink>(symlink_path.string(), config);
     REQUIRE_NE(third_sink, first_sink);
     REQUIRE_NE(third_sink, second_sink);
   }
@@ -338,6 +435,75 @@ TEST_CASE("file_sink_retargeted_symlink_returns_sink_of_new_target")
   fs::remove(second_target, ec);
   fs::remove(base_dir, ec);
   REQUIRE_FALSE(ec);
+#endif
+}
+
+/***/
+TEST_CASE("file_sink_keeps_its_handle_when_a_symlink_points_to_a_missing_target")
+{
+#if !defined(_WIN32)
+  fs::path const directory{"sink_manager_dangling_retarget_dir"};
+  fs::path const original = directory / "first.log";
+  fs::path const other = directory / "second.log";
+  fs::path const backup = directory / "second.log.1";
+  fs::path const link = directory / "current.log";
+  fs::remove_all(directory);
+  fs::create_directory(directory);
+
+  std::error_code error;
+  fs::create_symlink(original.filename(), link, error);
+  if (error)
+  {
+    fs::remove(directory);
+    return;
+  }
+
+  auto const write_record = [](Sink& sink, std::string_view text)
+  {
+    LogRecord record;
+    record.log_statement = text;
+    sink.write_log(record);
+    sink.flush_sink(SinkFlushReason::Explicit);
+  };
+
+  {
+    FileSinkConfig config;
+    config.set_open_mode('w');
+    auto first_sink = SinkManager::instance().create_or_get_file_sink<FileSink>(link, config);
+    auto second_sink = SinkManager::instance().create_or_get_file_sink<FileSink>(other, config);
+    write_record(*second_sink, "before rotation\n");
+
+    fs::rename(other, backup);
+    REQUIRE(fs::remove(link));
+    fs::create_symlink(other.filename(), link);
+    write_record(*first_sink, "first\n");
+    write_record(*first_sink, "second\n");
+    REQUIRE_FALSE(fs::exists(other));
+
+    write_record(*second_sink, "in backup\n");
+    write_record(*second_sink, "in replacement\n");
+    CHECK_EQ(testing::file_contents(original), (std::vector<std::string>{"first", "second"}));
+    CHECK_EQ(testing::file_contents(backup),
+             (std::vector<std::string>{"before rotation", "in backup"}));
+    CHECK_EQ(testing::file_contents(other), (std::vector<std::string>{"in replacement"}));
+
+    // Removing just the link leaves the original sink attached to its file.
+    REQUIRE(fs::remove(link));
+    write_record(*first_sink, "link removed\n");
+    REQUIRE_FALSE(fs::exists(link));
+    CHECK_EQ(testing::file_contents(original),
+             (std::vector<std::string>{"first", "second", "link removed"}));
+
+    // Removing the original target of the configured link still recreates that file.
+    fs::create_symlink(original.filename(), link);
+    REQUIRE(fs::remove(original));
+    write_record(*first_sink, "unlinked\n");
+    write_record(*first_sink, "recreated\n");
+    CHECK_EQ(testing::file_contents(original), (std::vector<std::string>{"recreated"}));
+  }
+
+  CHECK_EQ(SinkManager::instance().cleanup_unused_sinks(), 2u);
+  fs::remove_all(directory);
 #endif
 }
 
@@ -375,6 +541,14 @@ TEST_CASE("file_sink_is_found_by_path_after_its_symlink_target_was_removed")
 
     REQUIRE_EQ(SinkManager::instance().get_sink(symlink_path.string()), sink);
     REQUIRE_EQ(SinkManager::instance().get_file_sink(symlink_path), sink);
+
+    // The configured path still names the sink if the link points to a different missing file.
+    REQUIRE(fs::remove(symlink_path));
+    fs::create_symlink("missing.log", symlink_path);
+    REQUIRE_EQ(SinkManager::instance().get_file_sink(symlink_path), sink);
+    REQUIRE_EQ(SinkManager::instance().get_sink(symlink_path.string()), sink);
+    REQUIRE_EQ(SinkManager::instance().create_or_get_file_sink<FileSink>(symlink_path), sink);
+    REQUIRE_FALSE(fs::exists(base_dir / "missing.log"));
   }
 
   REQUIRE_EQ(SinkManager::instance().cleanup_unused_sinks(), 1);
@@ -388,7 +562,6 @@ TEST_CASE("file_sink_is_found_by_path_after_its_symlink_target_was_removed")
 /***/
 TEST_CASE("file_sink_is_found_by_path_after_its_directory_was_renamed")
 {
-#if !defined(_WIN32)
   fs::path const base_dir = fs::path{"sink_manager_renamed_dir"};
   fs::path const renamed_dir = fs::path{"sink_manager_renamed_dir_moved"};
 
@@ -397,9 +570,15 @@ TEST_CASE("file_sink_is_found_by_path_after_its_directory_was_renamed")
   fs::create_directories(base_dir, ec);
   REQUIRE_FALSE(ec);
 
-  // The path as the sink is registered with it
-  fs::path const file = fs::canonical(base_dir, ec) / "app.log";
+  // The path as the sink is registered with it. On Windows an extended-length path, which some
+  // standard libraries do not take for an absolute one
+  fs::path const directory = fs::canonical(base_dir, ec);
   REQUIRE_FALSE(ec);
+#if defined(_WIN32)
+  fs::path const file = detail::to_extended_windows_path(directory) / "app.log";
+#else
+  fs::path const file = directory / "app.log";
+#endif
 
   {
     std::shared_ptr<Sink> sink =
@@ -409,17 +588,19 @@ TEST_CASE("file_sink_is_found_by_path_after_its_directory_was_renamed")
     // The path cannot be normalized without its directory. The sink still has the file open,
     // and is found by the path that it was created with, as it is by that name
     fs::rename(base_dir, renamed_dir, ec);
-    REQUIRE_FALSE(ec);
 
-    REQUIRE_EQ(SinkManager::instance().get_sink(file.string()), sink);
-    REQUIRE_EQ(SinkManager::instance().get_file_sink(file), sink);
+    if (!ec)
+    {
+      REQUIRE_EQ(SinkManager::instance().get_sink(file.string()), sink);
+      REQUIRE_EQ(SinkManager::instance().get_file_sink(file), sink);
+    }
   }
 
   REQUIRE_EQ(SinkManager::instance().cleanup_unused_sinks(), 1);
 
+  fs::remove_all(base_dir, ec);
   fs::remove_all(renamed_dir, ec);
   REQUIRE_FALSE(ec);
-#endif
 }
 
 /***/
@@ -745,6 +926,75 @@ TEST_CASE("file_sink_with_a_date_suffix_is_found_by_the_file_it_opened")
 
   // The sink is registered by its path and by the file it opened
   REQUIRE_EQ(SinkManager::instance().cleanup_unused_sinks(), 2u);
+  REQUIRE(fs::remove(opened_filename));
+}
+
+/***/
+TEST_CASE("file_sink_with_a_date_suffix_does_not_take_the_file_of_a_live_sink")
+{
+  std::string const configured_name{"sink_manager_date_suffix_collision.log"};
+
+  FileSinkConfig dated_config;
+  dated_config.set_filename_append_option(FilenameAppendOption::StartDate);
+
+  auto& manager = SinkManager::instance();
+  fs::path opened_filename;
+
+  {
+    auto const dated_sink = manager.create_sink<FileSink>(configured_name, dated_config);
+    opened_filename = dated_sink->get_filename();
+  }
+
+  REQUIRE_EQ(manager.cleanup_unused_sinks(), 2u);
+
+  {
+    // The second sink opens the file of the first one through its date suffix. The first one
+    // stays the sink of that file, also once the second is gone
+    auto const file_sink = manager.create_sink<FileSink>(opened_filename.string());
+    auto dated_sink = manager.create_sink<FileSink>(configured_name, dated_config);
+    REQUIRE_EQ(dated_sink->get_filename(), opened_filename);
+    REQUIRE_EQ(manager.get_sink(opened_filename.string()), file_sink);
+
+    dated_sink.reset();
+    REQUIRE_EQ(manager.get_sink(opened_filename.string()), file_sink);
+    REQUIRE_EQ(manager.create_or_get_sink<FileSink>(opened_filename.string()), file_sink);
+  }
+
+  REQUIRE_EQ(manager.cleanup_unused_sinks(), 3u);
+  REQUIRE(fs::remove(opened_filename));
+}
+
+/***/
+TEST_CASE("file_sink_with_a_date_suffix_is_found_when_the_first_sink_of_its_file_is_gone")
+{
+  std::string const configured_name{"sink_manager_date_suffix_first_gone.log"};
+
+  FileSinkConfig dated_config;
+  dated_config.set_filename_append_option(FilenameAppendOption::StartDate);
+
+  auto& manager = SinkManager::instance();
+  fs::path opened_filename;
+
+  {
+    auto const dated_sink = manager.create_sink<FileSink>(configured_name, dated_config);
+    opened_filename = dated_sink->get_filename();
+  }
+
+  REQUIRE_EQ(manager.cleanup_unused_sinks(), 2u);
+
+  {
+    // The first sink of the file is destroyed first. The second one, which opened the file through
+    // its date suffix, is then the sink of the file
+    auto file_sink = manager.create_sink<FileSink>(opened_filename.string());
+    auto const dated_sink = manager.create_sink<FileSink>(configured_name, dated_config);
+    REQUIRE_EQ(dated_sink->get_filename(), opened_filename);
+
+    file_sink.reset();
+    REQUIRE_EQ(manager.get_sink(opened_filename.string()), dated_sink);
+    REQUIRE_EQ(manager.create_or_get_sink<FileSink>(opened_filename.string()), dated_sink);
+  }
+
+  REQUIRE_EQ(manager.cleanup_unused_sinks(), 3u);
   REQUIRE(fs::remove(opened_filename));
 }
 

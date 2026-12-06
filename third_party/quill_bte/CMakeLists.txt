@@ -1,5 +1,4 @@
 cmake_minimum_required(VERSION 3.12...4.0)
-project(quill)
 
 #-------------------------------------------------------------------------------------------------------
 # Options
@@ -65,7 +64,9 @@ endif ()
 #-------------------------------------------------------------------------------------------------------
 # Custom cmake functions
 #-------------------------------------------------------------------------------------------------------
-set(CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake" ${CMAKE_MODULE_PATH})
+# Before project(), which needs the version: relative to this file, as PROJECT_SOURCE_DIR is still
+# the directory of a parent project or unset
+set(CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}/cmake" ${CMAKE_MODULE_PATH})
 include(QuillUtils)
 
 #-------------------------------------------------------------------------------------------------------
@@ -75,9 +76,9 @@ quill_extract_version()
 project(quill VERSION ${QUILL_VERSION} LANGUAGES CXX)
 
 #-------------------------------------------------------------------------------------------------------
-# Set default build to release
+# Set default build to release, unless the build type is the one of a parent project
 #-------------------------------------------------------------------------------------------------------
-if (NOT CMAKE_BUILD_TYPE)
+if (QUILL_MASTER_PROJECT AND NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Choose the type of build" FORCE)
 endif ()
 
@@ -153,7 +154,8 @@ endif ()
 # Strip MSVC default /EHsc when building without exceptions so that /EHs-c- is not
 # silently overridden. Must happen at directory scope; doing this inside a function
 # would be a no-op because CMAKE_CXX_FLAGS assignments would not escape the function.
-if (QUILL_NO_EXCEPTIONS AND CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+# MSVC is also true for clang-cl, whose default flags have /EHsc as well.
+if (QUILL_NO_EXCEPTIONS AND MSVC)
     string(REPLACE "/EHsc" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
 endif ()
 
@@ -243,6 +245,7 @@ set(HEADER_FILES
         include/quill/core/Attributes.h
         include/quill/core/BoundedSPSCQueue.h
         include/quill/core/BufferUtilities.h
+        include/quill/core/ByteScan.h
         include/quill/core/ChronoTimeUtils.h
         include/quill/core/ClockSource.h
         include/quill/core/Common.h
@@ -278,6 +281,7 @@ set(HEADER_FILES
         include/quill/sinks/ConsoleSink.h
         include/quill/sinks/FileSink.h
         include/quill/sinks/JsonSink.h
+        include/quill/sinks/LogfmtSink.h
         include/quill/sinks/LogRecord.h
         include/quill/sinks/MetricRecord.h
         include/quill/sinks/NullSink.h
@@ -310,6 +314,7 @@ set(HEADER_FILES
         include/quill/std/Variant.h
         include/quill/std/Vector.h
         include/quill/std/WideString.h
+        include/quill/std/detail/SequenceCodec.h
 
         include/quill/Backend.h
         include/quill/BackendTscClock.h
@@ -336,6 +341,7 @@ set(HEADER_FILES
 # Add as a library
 add_library(${TARGET_NAME} INTERFACE)
 add_library(${TARGET_NAME}::${TARGET_NAME} ALIAS ${TARGET_NAME})
+target_compile_features(${TARGET_NAME} INTERFACE cxx_std_17)
 
 if (QUILL_NO_EXCEPTIONS)
     target_compile_definitions(${TARGET_NAME} INTERFACE -DQUILL_NO_EXCEPTIONS)
@@ -378,6 +384,19 @@ endif ()
 # Let the toolchain select the C runtime; mixing MinGW's MSVCRT and UCRT is unsafe.
 target_link_libraries(${TARGET_NAME} INTERFACE Threads::Threads)
 
+# std::atomic<uint64_t> needs libatomic on some 32-bit targets, e.g. ARMv5 (Debian armel)
+check_cxx_atomics_available(QUILL_HAVE_CXX_ATOMIC)
+if (NOT QUILL_HAVE_CXX_ATOMIC)
+    # Link libatomic only when it is what the program was missing
+    check_cxx_atomics_available(QUILL_HAVE_CXX_ATOMIC_WITH_LIBATOMIC atomic)
+    if (QUILL_HAVE_CXX_ATOMIC_WITH_LIBATOMIC)
+        target_link_libraries(${TARGET_NAME} INTERFACE atomic)
+        set(QUILL_ATOMIC_LIBS "-latomic")
+    endif ()
+endif ()
+
+# The exported link dependency follows the installing compiler.
+# GCC 8 needs an install built with it.
 if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9.0)
     target_link_libraries(${TARGET_NAME} INTERFACE stdc++fs)
 endif ()
@@ -385,15 +404,13 @@ endif ()
 # Add include directories for this library
 target_include_directories(${TARGET_NAME}
         INTERFACE
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-        $<INSTALL_INTERFACE:include>)
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 
 # Expose the bundled formatter independently of Quill's logging dependencies and options.
 add_library(fmtquill INTERFACE)
 add_library(quill::fmtquill ALIAS fmtquill)
 target_include_directories(fmtquill INTERFACE
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-        $<INSTALL_INTERFACE:include>)
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 
 # Compiler options
 target_compile_options(${TARGET_NAME} INTERFACE
@@ -431,10 +448,13 @@ if (QUILL_BUILD_MODULE)
     endif ()
 
     if (QUILL_NO_EXCEPTIONS)
-        # The module and its importers must agree on exception and RTTI support.
-        target_compile_options(quill_module PUBLIC
-                $<$<OR:$<CXX_COMPILER_ID:GNU>,$<CXX_COMPILER_ID:Clang>,$<CXX_COMPILER_ID:AppleClang>>:-fno-exceptions;-fno-rtti>
-                $<$<CXX_COMPILER_ID:MSVC>:/GR-;/EHs-c-;/D_HAS_EXCEPTIONS=0>)
+        # The module and its importers must agree on exception and RTTI support. MSVC is true for
+        # cl and clang-cl, which take MSVC options, see set_common_compile_options()
+        if (MSVC)
+            target_compile_options(quill_module PUBLIC /GR- /EHs-c- /D_HAS_EXCEPTIONS=0)
+        elseif (CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
+            target_compile_options(quill_module PUBLIC -fno-exceptions -fno-rtti)
+        endif ()
     endif ()
 endif ()
 
@@ -463,8 +483,10 @@ if (QUILL_MASTER_PROJECT OR QUILL_ENABLE_INSTALL)
     set(QUILL_INC_DIR ${CMAKE_INSTALL_INCLUDEDIR} CACHE STRING
             "Installation directory for include files, relative to ${CMAKE_INSTALL_PREFIX}.")
 
-    set(QUILL_PKGCONFIG_DIR ${CMAKE_INSTALL_LIBDIR}/pkgconfig CACHE PATH
+    set(QUILL_PKGCONFIG_DIR ${CMAKE_INSTALL_LIBDIR}/pkgconfig CACHE STRING
             "Installation directory for pkgconfig (.pc) files, relative to ${CMAKE_INSTALL_PREFIX}.")
+    # install(FILES) converts backslashes to slashes. Use the same path in install(CODE).
+    string(REPLACE "\\" "/" QUILL_PKGCONFIG_DIR "${QUILL_PKGCONFIG_DIR}")
 
     # Use the thread lib flag that find_package(Threads) resolved for this platform
     # (e.g. -pthread on FreeBSD, -lpthread on older Linux, empty where pthread is in libc).
@@ -474,16 +496,46 @@ if (QUILL_MASTER_PROJECT OR QUILL_ENABLE_INSTALL)
         set(QUILL_PTHREAD_LIBS "${CMAKE_THREAD_LIBS_INIT}")
     endif ()
 
+    # The include directory of quill.pc. Under the prefix it is given relative to the .pc file, so
+    # that the package can be installed to another prefix with cmake --install --prefix
+    if (IS_ABSOLUTE "${QUILL_INC_DIR}")
+        set(QUILL_PKGCONFIG_INCLUDEDIR "${QUILL_INC_DIR}")
+    elseif (IS_ABSOLUTE "${QUILL_PKGCONFIG_DIR}")
+        # Only the headers move with --prefix. Resolve their prefix when CMake installs the file.
+        set(QUILL_PKGCONFIG_INCLUDEDIR "\${CMAKE_INSTALL_PREFIX}/${QUILL_INC_DIR}")
+    else ()
+        file(RELATIVE_PATH quill_pkgconfig_to_include "${CMAKE_INSTALL_PREFIX}/${QUILL_PKGCONFIG_DIR}"
+                "${CMAKE_INSTALL_PREFIX}/${QUILL_INC_DIR}")
+        set(QUILL_PKGCONFIG_INCLUDEDIR "\${pcfiledir}/${quill_pkgconfig_to_include}")
+    endif ()
+
     # Generate pkgconfig
     configure_file(
             "${CMAKE_CURRENT_LIST_DIR}/cmake/quill.pc.in"
             "${pkgconfig}"
             @ONLY)
 
-    # Copy pkgconfig
     install(FILES "${pkgconfig}" DESTINATION "${QUILL_PKGCONFIG_DIR}")
+    if (IS_ABSOLUTE "${QUILL_PKGCONFIG_DIR}" AND NOT IS_ABSOLUTE "${QUILL_INC_DIR}")
+        # Keep CMake's normal installation permissions, manifest and absolute-destination checks.
+        string(CONFIGURE [[
+            file(READ "@pkgconfig@" quill_pc_contents)
+            string(REPLACE "\${CMAKE_INSTALL_PREFIX}" "${CMAKE_INSTALL_PREFIX}"
+                    quill_pc_contents "${quill_pc_contents}")
+            set(quill_pc_destination "$ENV{DESTDIR}@QUILL_PKGCONFIG_DIR@/quill.pc")
+            # CMAKE_INSTALL_MODE can install the template as a symlink. Only this installation
+            # receives the resolved prefix, so replace the link before writing its contents.
+            if (IS_SYMLINK "${quill_pc_destination}")
+                file(REMOVE "${quill_pc_destination}")
+                configure_file("@pkgconfig@" "${quill_pc_destination}" COPYONLY)
+            endif ()
+            file(WRITE "${quill_pc_destination}" "${quill_pc_contents}")
+        ]] quill_pkgconfig_install_code @ONLY)
+        install(CODE "${quill_pkgconfig_install_code}")
+    endif ()
 
     # Generate the version, config and target files into the build directory.
+    # Installed packages also satisfy requests for older versions.
     write_basic_package_version_file(
             ${version_config}
             VERSION ${QUILL_VERSION}
@@ -505,13 +557,17 @@ if (QUILL_MASTER_PROJECT OR QUILL_ENABLE_INSTALL)
     install(TARGETS ${TARGET_NAME} fmtquill EXPORT ${targets_export_name}
             LIBRARY DESTINATION ${QUILL_LIB_DIR}
             ARCHIVE DESTINATION ${QUILL_LIB_DIR}
-            RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+            RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+            INCLUDES DESTINATION ${QUILL_INC_DIR})
 
     # Export the library
     install(EXPORT ${targets_export_name} DESTINATION ${QUILL_CMAKE_DIR}
             NAMESPACE quill::)
+endif ()
 
-    # ---- Packaging ---- #
+# ---- Packaging ---- #
+# CPack writes its configuration to the top-level build directory, which is a parent project's
+if (QUILL_MASTER_PROJECT)
     set(CPACK_GENERATOR ZIP)
     set(CPACK_INCLUDE_TOPLEVEL_DIRECTORY 0)
     set(CPACK_INSTALL_CMAKE_PROJECTS "${CMAKE_BINARY_DIR}" "${PROJECT_NAME}" ALL .)
