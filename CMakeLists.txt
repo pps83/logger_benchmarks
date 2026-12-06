@@ -22,6 +22,14 @@ endif()
 set(CMAKE_VERBOSE_MAKEFILE TRUE CACHE BOOL "Verbose output" FORCE)
 set(BUILD_SHARED_LIBS "OFF")
 
+# backtest-engine's checkout and a CMake build of it (libcommon.a), for the first-log side programs that need its code
+set(BTE_DIR "" CACHE PATH "backtest-engine checkout")
+set(BTE_BUILD_DIR "" CACHE PATH "backtest-engine CMake build directory holding libcommon.a")
+if (MSVC AND BTE_DIR)
+    # The static runtime, as backtest-engine's common.lib is built
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
+endif ()
+
 #-------------------------------------------------------------------------------------------------------
 # Set default build to release
 #-------------------------------------------------------------------------------------------------------
@@ -72,3 +80,4 @@ logger_benchmarks_add_boost_log()
 add_subdirectory(bte EXCLUDE_FROM_ALL)
 
 add_subdirectory(benchmarks)
+include(benchmarks/first_log/FirstLog.cmake)
