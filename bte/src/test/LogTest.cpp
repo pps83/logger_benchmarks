@@ -3584,6 +3584,35 @@ TEST_F(LogLinesTest, FmtArgsLevelStartsTheLine)
     EXPECT_EQ(linesOf(logWithLevelThroughFmtArgs), expected);
 }
 
+enum class FmtColor { Red, Green };
+
+template <>
+struct std::formatter<FmtColor> : std::formatter<std::string_view>
+{
+    auto format(FmtColor color, std::format_context& context) const
+    {
+        return std::formatter<std::string_view>::format(color == FmtColor::Red ? "red" : "green", context);
+    }
+};
+
+static void logFieldsThroughFmtArgs()
+{
+    fmtLog(0, "{} {} {} {} {} {}", true, 'c', static_cast<int8_t>(-5), static_cast<uint8_t>(200), 0.1f, 0.1);
+    fmtLog(0, "{:>6}|{:<4}|{:08.3f}|{:>7}", 42, "ab", 3.14159, FmtColor::Green);
+    fmtLog(0, "{1} {0} {1} {{}}", "a", std::string("b"));
+    fmtLog(0, "{:{}}|{:.{}f}", 7, 4, 2.5, 2);
+    fmtLog(0, "%5s|%-*d|%.3s|%.*s|%lld|%c|%%", "ab", 4, 7, std::string("abcdef"), 2, std::string_view("xyz"), -1LL,
+           'q');
+}
+
+static const std::vector<std::string> kFieldLines {"true c -5 200 0.1 0.1", "    42|ab  |0003.142|  green", "b a b {}",
+                                                   "   7|2.50", "   ab|7   |abc|xy|-1|q|%"};
+
+TEST_F(LogLinesTest, FmtArgsFormatEachFieldAsItsType)
+{
+    EXPECT_EQ(linesOf(logFieldsThroughFmtArgs), kFieldLines);
+}
+
 #if defined(_WIN32) || defined(__linux__)
 // An int underneath on every compiler: g++ and clang give such an enum an unsigned type, which %.*s refuses
 enum PrecisionOfThree : int { kThreeChars = 3 };
@@ -3685,6 +3714,17 @@ TEST(FmtArgs, FormatNow)
     EXPECT_EQ(fmtFormat("%d %s %.1f", FmtSide::Buy, "x", 0.25f), "1 x 0.2");
     EXPECT_EQ(fmtFormat("counter {}", Counter {5}), "counter 5");
     EXPECT_EQ(fmtFormat("plain"), "plain");
+}
+
+TEST(FmtArgs, FormatNowEachFieldAsItsType)
+{
+    const std::vector<std::string> lines {
+        fmtFormat("{} {} {} {} {} {}", true, 'c', static_cast<int8_t>(-5), static_cast<uint8_t>(200), 0.1f, 0.1),
+        fmtFormat("{:>6}|{:<4}|{:08.3f}|{:>7}", 42, "ab", 3.14159, FmtColor::Green),
+        fmtFormat("{1} {0} {1} {{}}", "a", std::string("b")), fmtFormat("{:{}}|{:.{}f}", 7, 4, 2.5, 2),
+        fmtFormat("%5s|%-*d|%.3s|%.*s|%lld|%c|%%", "ab", 4, 7, std::string("abcdef"), 2, std::string_view("xyz"), -1LL,
+                  'q')};
+    EXPECT_EQ(lines, kFieldLines);
 }
 
 TEST(FmtArgs, RuntimeErrorMessage)

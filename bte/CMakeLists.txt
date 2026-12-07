@@ -14,6 +14,7 @@ function(bte_log_library NAME)
         src/AsyncLog.cpp
         src/date_utc.cpp
         src/DestructionManager.cpp
+        src/FmtArgs.cpp
         src/SyncLog.cpp
         src/format.cpp
         src/log.cpp
@@ -22,6 +23,7 @@ function(bte_log_library NAME)
         src/sysutil.cpp
         src/time.cpp
         src/time_tsc.cpp
+        src/vlog.cpp
     )
     if (WIN32)
         target_sources(${NAME} PRIVATE src/GetProcAddr.cpp)
@@ -83,22 +85,27 @@ if (NOT CMAKE_BUILD_TYPE STREQUAL "Debug" AND NOT CMAKE_CXX_FLAGS MATCHES "sanit
     endif()
 endif()
 
-# An optimized build fails when LLOG links what only LOG needs (src/test/LogSizeCheck.cmake)
+# An optimized build fails when a log call links code it does not need (src/test/LogSizeCheck.cmake)
 if (NOT CMAKE_BUILD_TYPE STREQUAL "Debug" AND NOT CMAKE_CXX_FLAGS MATCHES "sanitize")
     add_executable(log_size_printf src/test/LogSizePrintf.cpp)
     add_executable(log_size_llog src/test/LogSizeLlog.cpp)
     add_executable(log_size_log src/test/LogSizeLog.cpp)
     add_executable(log_size_llog_fmt src/test/LogSizeLlogFmt.cpp)
     add_executable(log_size_log_fmt src/test/LogSizeLogFmt.cpp)
-    foreach (target log_size_llog log_size_log log_size_llog_fmt log_size_log_fmt)
+    add_executable(log_size_vlog_one src/test/LogSizeVlogOne.cpp)
+    add_executable(log_size_vlog_many src/test/LogSizeVlogMany.cpp)
+    foreach (target log_size_llog log_size_log log_size_llog_fmt log_size_log_fmt log_size_vlog_one log_size_vlog_many)
         target_link_libraries(${target} PRIVATE btelog)
     endforeach()
-    add_dependencies(log_size_log_fmt log_size_printf log_size_llog log_size_log log_size_llog_fmt)
+    add_dependencies(log_size_log_fmt log_size_printf log_size_llog log_size_log log_size_llog_fmt log_size_vlog_one
+                     log_size_vlog_many)
     add_dependencies(bte_log_tests log_size_log_fmt)
     add_custom_command(TARGET log_size_log_fmt POST_BUILD
         COMMAND ${CMAKE_COMMAND} "-DPRINTF=$<TARGET_FILE:log_size_printf>" "-DLLOG=$<TARGET_FILE:log_size_llog>"
                 "-DLOG=$<TARGET_FILE:log_size_log>" "-DLLOG_FMT=$<TARGET_FILE:log_size_llog_fmt>"
-                "-DLOG_FMT=$<TARGET_FILE:log_size_log_fmt>" -P ${CMAKE_CURRENT_SOURCE_DIR}/src/test/LogSizeCheck.cmake
+                "-DLOG_FMT=$<TARGET_FILE:log_size_log_fmt>" "-DVLOG_ONE=$<TARGET_FILE:log_size_vlog_one>"
+                "-DVLOG_MANY=$<TARGET_FILE:log_size_vlog_many>"
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/src/test/LogSizeCheck.cmake
         COMMENT "Checking that LLOG links far less than LOG")
 endif()
 

@@ -1010,6 +1010,25 @@ FIRST_LOG_CODE static void placeRecord(unsigned char* at, const unsigned char* r
     logdetail::placeBuilt(at, size);
 }
 
+void logdetail::submitBuiltRecord(const unsigned char* record, size_t size)
+{
+    countLogCppCall();
+    Writer& writer = *tWriter;
+    unsigned char* last = lastRecord(writer);
+    if (kLogRepeatCheck && repeatsLast(writer, last, record, size))
+    {
+        addRepeat(last, timestamp());
+        return;
+    }
+    unsigned char* at = roomFor(size);
+    if (at == nullptr)
+    {
+        writeSync(record);
+        return;
+    }
+    placeRecord(at, record, size);
+}
+
 // LLOG's record, built on its caller's stack, goes into the thread's queue as LOG's record would
 static void queueLlogRecord(const unsigned char* record, size_t size)
 {

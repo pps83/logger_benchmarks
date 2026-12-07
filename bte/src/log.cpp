@@ -1,6 +1,5 @@
 #include "log.h"
 #include "AsyncLog.h"
-#include "FmtArgs.h"
 #include "SyncLog.h"
 #include "sysutil.h"
 #include <stdio.h>
@@ -192,14 +191,4 @@ void LOG(std::string_view text)
 {
     countLogCppCall();
     logdetail::submitText(text);
-}
-
-void vLOG(const FmtArgs& args)
-{
-    args.queue(fmtdetail::kNoLevel);
-}
-
-void vLOG(LogLevel level, const FmtArgs& args)
-{
-    args.queue(static_cast<uint8_t>(level));
 }

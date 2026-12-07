@@ -3,14 +3,14 @@
 #include "logfmt.h"
 
 NORETURN void throwRuntimeErrorMessage(const std::string& message);
+NORETURN void throwRuntimeError(const FmtArgs& args);
 
 // Like the logger, check literal printf and {} formats at the call. The error is formatted on this thread.
 template <typename... Args>
-NORETURN void throw_runtime_error(FmtString<Args...> format, const Args&... args)
+NORETURN FORCEINLINE void throw_runtime_error(FmtString<Args...> format, const Args&... args)
 {
-    std::string message;
-    fmtdetail::formatNow<std::decay_t<const Args&>...>(message, format.text, format.kind, args...);
-    throwRuntimeErrorMessage(message);
+    const fmtdetail::Held<std::decay_t<const Args&>...> held(args...);
+    throwRuntimeError(held.args(format.text, format.kind));
 }
 
 // A printf format supplied at runtime keeps its original printf semantics.

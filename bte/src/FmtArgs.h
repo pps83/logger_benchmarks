@@ -21,14 +21,18 @@ namespace fmtdetail
 {
 
 using logdetail::Kind;
+// Field: a record's copy, its length first
+enum class TextKind : uint8_t { None, String, View, CString, Field };
 
-enum class TextKind : uint8_t { None, String, View, CString };
+// Formats a type that std::format knows only through its own std::formatter, as `field` ("{:>8}") asks
+using FormatOther = void (*)(std::string& out, std::string_view field, const void* value);
 
 struct ArgInfo
 {
     FmtType type;
     uint8_t size;
     TextKind text;
+    FormatOther formatOther; // an enum's or a custom type's std::formatter, if it has one
 };
 
 // Numbers, enums, pointers and C strings are passed on by value, anything else by reference
@@ -52,45 +56,52 @@ constexpr bool isOther = !byValue<D> && !isText<D>;
 template <typename T>
 constexpr bool hasFormatter = std::is_default_constructible_v<std::formatter<std::remove_cvref_t<T>, char>>;
 
+// An enum is read from a record, where it may be unaligned
+template <typename D>
+void formatOther(std::string& out, std::string_view field, const void* value)
+{
+    if constexpr (std::is_enum_v<D>)
+    {
+        D copy;
+        memcpy(&copy, value, sizeof(copy));
+        logdetail::formatFmt(out, field, std::make_format_args(copy));
+    }
+    else
+        logdetail::formatFmt(out, field, std::make_format_args(*static_cast<const D*>(value)));
+}
+
 template <typename D>
 consteval ArgInfo argInfoOf()
 {
+    ArgInfo info {FmtType::Other, 0, TextKind::None, nullptr};
     if constexpr (std::is_same_v<D, bool>)
-        return {FmtType::Bool, sizeof(D), TextKind::None};
+        info.type = FmtType::Bool;
     else if constexpr (std::is_same_v<D, char>)
-        return {FmtType::Char, sizeof(D), TextKind::None};
+        info.type = FmtType::Char;
     else if constexpr (std::is_enum_v<D>)
-    {
-        const FmtType type = std::is_signed_v<std::underlying_type_t<D>> ? FmtType::Int : FmtType::UInt;
-        return {type, sizeof(D), TextKind::None};
-    }
+        info.type = std::is_signed_v<std::underlying_type_t<D>> ? FmtType::Int : FmtType::UInt;
     else if constexpr (std::is_integral_v<D>)
-        return {std::is_signed_v<D> ? FmtType::Int : FmtType::UInt, sizeof(D), TextKind::None};
+        info.type = std::is_signed_v<D> ? FmtType::Int : FmtType::UInt;
     else if constexpr (std::is_floating_point_v<D>)
-        return {FmtType::Float, sizeof(D), TextKind::None};
-    else if constexpr (std::is_same_v<D, std::string>)
-        return {FmtType::Text, 0, TextKind::String};
-    else if constexpr (std::is_same_v<D, std::string_view>)
-        return {FmtType::Text, 0, TextKind::View};
-    else if constexpr (isCString<D>)
-        return {FmtType::Text, 0, TextKind::CString};
+        info.type = FmtType::Float;
+    else if constexpr (isText<D>)
+    {
+        info.type = FmtType::Text;
+        info.text = std::is_same_v<D, std::string> ? TextKind::String
+                    : std::is_same_v<D, std::string_view> ? TextKind::View : TextKind::CString;
+    }
     else if constexpr (byValue<D>)
-        return {FmtType::Pointer, sizeof(D), TextKind::None};
-    else
-        return {FmtType::Other, 0, TextKind::None};
+        info.type = FmtType::Pointer;
+    if constexpr (byValue<D> && !isText<D>)
+        info.size = sizeof(D);
+    if constexpr ((std::is_enum_v<D> || isOther<D>) && hasFormatter<D>)
+        info.formatOther = &formatOther<D>;
+    return info;
 }
-
-// What depends only on the argument types: one static Ops serves every call with the same types
-struct Ops
-{
-    const ArgInfo* infos;
-    size_t count;
-    void (*queue)(const FmtArgs& args, uint8_t level);
-    void (*format)(const FmtArgs& args, std::string& out);
-};
 
 // A record's level byte for a line vLOG wrote without one
 constexpr uint8_t kNoLevel = 0xff;
+
 
 // Compile-time errors of FmtString: calling one ends the constant evaluation, and the compiler names it
 void formatMixesPrintfConversionsAndFmtFields();
@@ -171,23 +182,25 @@ struct BasicFmtString
 template <typename... Args>
 using FmtString = BasicFmtString<std::type_identity_t<Args>...>;
 
+
 // One argument of an FmtArgs, read through its type
 class FmtArg
 {
 public:
-    FmtArg(const fmtdetail::ArgInfo& info, const void* value) : info(info), value(value) {}
+    FmtArg() = default;
+    FmtArg(const fmtdetail::ArgInfo& info, const void* value) : argInfo(info), address(value) {}
 
     FmtType type() const
     {
-        return info.type;
+        return argInfo.type;
     }
 
     // Bool, Char, Int and UInt
     int64_t asInt() const
     {
-        if (info.type == FmtType::UInt)
+        if (argInfo.type == FmtType::UInt)
             return static_cast<int64_t>(asUInt());
-        switch (info.size)
+        switch (argInfo.size)
         {
         case 1:
             return read<int8_t>();
@@ -202,9 +215,9 @@ public:
 
     uint64_t asUInt() const
     {
-        if (info.type != FmtType::UInt)
+        if (argInfo.type != FmtType::UInt)
             return static_cast<uint64_t>(asInt());
-        switch (info.size)
+        switch (argInfo.size)
         {
         case 1:
             return read<uint8_t>();
@@ -219,19 +232,21 @@ public:
 
     double asDouble() const
     {
-        if (info.size == sizeof(float))
+        if (argInfo.size == sizeof(float))
             return read<float>();
-        if (info.size == sizeof(double))
+        if (argInfo.size == sizeof(double))
             return read<double>();
         return static_cast<double>(read<long double>());
     }
 
     std::string_view asText() const
     {
-        if (info.text == fmtdetail::TextKind::String)
-            return *static_cast<const std::string*>(value);
-        if (info.text == fmtdetail::TextKind::View)
-            return *static_cast<const std::string_view*>(value);
+        if (argInfo.text == fmtdetail::TextKind::String)
+            return *static_cast<const std::string*>(address);
+        if (argInfo.text == fmtdetail::TextKind::View)
+            return *static_cast<const std::string_view*>(address);
+        if (argInfo.text == fmtdetail::TextKind::Field)
+            return {static_cast<const char*>(address) + sizeof(uint32_t), read<uint32_t>()};
         return read<const char*>();
     }
 
@@ -240,24 +255,36 @@ public:
         return read<const void*>();
     }
 
+    const fmtdetail::ArgInfo& info() const
+    {
+        return argInfo;
+    }
+
+    // The argument's own object, or its copy in a record
+    const void* value() const
+    {
+        return address;
+    }
+
 private:
     template <typename T>
     T read() const
     {
         T result;
-        memcpy(&result, value, sizeof(result));
+        memcpy(&result, address, sizeof(result));
         return result;
     }
 
-    const fmtdetail::ArgInfo& info;
-    const void* value;
+    fmtdetail::ArgInfo argInfo {};
+    const void* address = nullptr;
 };
 
 class FmtArgs
 {
 public:
-    FmtArgs(const char* format, logdetail::Kind kind, const void* const* values, const fmtdetail::Ops& ops)
-        : formatText(format), formatKind(kind), values(values), ops(ops)
+    FmtArgs(const char* format, logdetail::Kind kind, const void* const* values, const fmtdetail::ArgInfo* infos,
+            size_t count)
+        : formatText(format), formatKind(kind), values(values), infos(infos), count(count)
     {
     }
 
@@ -273,12 +300,12 @@ public:
 
     size_t size() const
     {
-        return ops.count;
+        return count;
     }
 
     FmtArg operator[](size_t i) const
     {
-        return FmtArg(ops.infos[i], values[i]);
+        return FmtArg(infos[i], values[i]);
     }
 
     // The argument's own object, in the caller's frame
@@ -287,24 +314,17 @@ public:
         return values[i];
     }
 
-    std::string format() const
-    {
-        std::string out;
-        ops.format(*this, out);
-        return out;
-    }
+    std::string format() const;
 
     // vLOG's part: written into the calling thread's queue as LOG writes it, text copied
-    void queue(uint8_t level) const
-    {
-        ops.queue(*this, level);
-    }
+    void queue(uint8_t level) const;
 
 private:
     const char* formatText;
     logdetail::Kind formatKind;
     const void* const* values;
-    const fmtdetail::Ops& ops;
+    const fmtdetail::ArgInfo* infos;
+    size_t count;
 };
 
 // LOG's line for the arguments: numbers and text copied into the record now, formatted on the logger thread
@@ -315,204 +335,51 @@ void vLOG(LogLevel level, const FmtArgs& args);
 namespace fmtdetail
 {
 
-// How a record stores an argument: text copied, pointers as const void*, anything else as it is
-template <typename D>
-using Stored = std::conditional_t<isText<D>, std::string_view,
-                                  std::conditional_t<std::is_pointer_v<D> || std::is_same_v<D, std::nullptr_t>,
-                                                     const void*, D>>;
+// One function formats every line, whatever its argument types, one printf conversion or {} field at a time
+void formatList(std::string& out, const char* format, Kind kind, const FmtArg* args);
 
-template <typename T>
-T readStored(logdetail::Reader& reader)
+// The text an argument gives its line: under printf's %.Ns or %.*s a C string is read up to N chars at most
+std::string_view lineText(const FmtArgs& args, size_t i);
+
+// The arguments of one line as formatList reads them: on the stack when there are a few
+class ArgList
 {
-    if constexpr (std::is_same_v<T, std::string_view>)
-        return reader.string();
-    else
-        return reader.scalar<T>();
-}
+public:
+    explicit ArgList(size_t count) : onHeap(count > kOnStack ? count : 0) {}
 
-template <typename D>
-Stored<D> stored(const void* value)
-{
-    if constexpr (std::is_same_v<D, std::string>)
-        return *static_cast<const std::string*>(value);
-    else if constexpr (isCString<D>)
-        return *static_cast<const D*>(value);
-    else
-        return static_cast<Stored<D>>(*static_cast<const D*>(value));
-}
-
-// What printf takes for a value: promoted numbers, a NUL-terminated text
-template <typename T>
-auto printfValue(const T& value)
-{
-    if constexpr (std::is_same_v<T, std::string_view>)
-        return value.data();
-    else if constexpr (std::is_same_v<T, std::string>)
-        return value.c_str();
-    else if constexpr (std::is_enum_v<T>)
-        return +std::to_underlying(value);
-    else if constexpr (std::is_same_v<T, float>)
-        return static_cast<double>(value);
-    else if constexpr (std::is_integral_v<T>)
-        return +value;
-    else
-        return value;
-}
-
-inline void prefixLevel(std::string& out, uint8_t level)
-{
-    if (level != kNoLevel)
-        out.insert(0, std::string("[") + logLevelName(static_cast<LogLevel>(level)) + "] ");
-}
-
-template <typename... D, size_t... I>
-const unsigned char* replayRecord(const unsigned char* bytes, std::string& out, std::index_sequence<I...>)
-{
-    logdetail::Reader reader(bytes);
-    const char* format = reader.scalar<const char*>();
-    const Kind kind = static_cast<Kind>(reader.scalar<uint8_t>());
-    const uint8_t level = reader.scalar<uint8_t>();
-    std::tuple<Stored<D>...> values {readStored<Stored<D>>(reader)...};
-    if (kind == Kind::Printf)
-        logdetail::formatPrintf(out, format, printfValue(std::get<I>(values))...);
-    else if (kind == Kind::Text)
-        out.assign(format);
-    else if constexpr ((hasFormatter<Stored<D>> && ...))
-        logdetail::formatFmt(out, format, std::make_format_args(std::get<I>(values)...));
-    prefixLevel(out, level);
-    return reader.position();
-}
-
-// Formats a record on the logger thread
-template <typename... D>
-const unsigned char* replay(const unsigned char* bytes, std::string& out)
-{
-    return replayRecord<D...>(bytes, out, std::index_sequence_for<D...> {});
-}
-
-// What std::format takes for an argument in the caller's frame: pointers as const void*, objects by reference
-template <typename D>
-using FmtHeld = std::conditional_t<std::is_pointer_v<D> && !isCString<D>, const void*,
-                                   std::conditional_t<byValue<D>, D, const D&>>;
-
-// What printf takes for an argument in the caller's frame; a string_view's text is copied, as printf needs a NUL
-template <typename D>
-using PrintfHeld = std::conditional_t<std::is_same_v<D, std::string_view>, std::string, FmtHeld<D>>;
-
-template <typename D>
-PrintfHeld<D> printfHeld(const D& value)
-{
-    if constexpr (std::is_same_v<D, std::string_view>)
-        return std::string(value);
-    else
-        return value;
-}
-
-// printf takes no custom type, so such a list is never printf's
-template <typename... D>
-void formatNow(std::string& out, const char* format, Kind kind, const D&... args)
-{
-    if constexpr (!(isOther<D> || ...))
+    FmtArg* data()
     {
-        if (kind == Kind::Printf)
-        {
-            logdetail::formatPrintf(out, format, printfValue(printfHeld(args))...);
-            return;
-        }
+        return onHeap.empty() ? onStack : onHeap.data();
     }
-    if (kind == Kind::Text)
-        out.assign(format);
-    else if constexpr ((hasFormatter<FmtHeld<D>> && ...))
-    {
-        std::tuple<FmtHeld<D>...> held {args...};
-        std::apply([&](auto&... value) { logdetail::formatFmt(out, format, std::make_format_args(value...)); }, held);
-    }
-}
 
-template <typename... D>
-void format(const FmtArgs& args, std::string& out)
-{
-    [&]<size_t... I>(std::index_sequence<I...>) {
-        formatNow<D...>(out, args.formatString(), args.kind(), *static_cast<const D*>(args.value(I))...);
-    }(std::index_sequence_for<D...> {});
-}
-
-// An argument's value as a %.*s precision, read as its own type: a short, a char or an enum is promoted to an int
-template <typename D>
-long long integerOf(const void* value)
-{
-    if constexpr (std::is_integral_v<D> || std::is_enum_v<D>)
-        return static_cast<long long>(*static_cast<const D*>(value));
-    else
-        return 0;
-}
-
-// A C string under %.Ns or %.*s is read up to N chars at most, as printf reads it, so it needs no terminator
-template <typename D>
-Stored<D> storedBounded(const void* value, logdetail::ArgUse use, long long precision)
-{
-    if constexpr (isCString<D>)
-        return logdetail::textView(*static_cast<const D*>(value), use.limit == -2 ? precision : use.limit);
-    else
-        return stored<D>(value);
-}
-
-template <typename... D, size_t... I>
-void queueRecord(const FmtArgs& args, uint8_t level, std::index_sequence<I...>)
-{
-    static constexpr logdetail::Site site {&replay<D...>};
-    if constexpr ((isCString<D> || ...))
-    {
-        if (args.kind() == Kind::Printf)
-        {
-            const auto uses = logdetail::printfArgUses<sizeof...(D)>(args.formatString());
-            // The value before each argument, the precision of a %.*s
-            const std::array<long long, sizeof...(D) + 1> before {0, integerOf<D>(args.value(I))...};
-            logdetail::recordFields<false>(site, args.formatString(), static_cast<uint8_t>(args.kind()), level,
-                                           storedBounded<D>(args.value(I), uses[I], before[I])...);
-            return;
-        }
-    }
-    logdetail::recordFields<false>(site, args.formatString(), static_cast<uint8_t>(args.kind()), level,
-                                   stored<D>(args.value(I))...);
-}
-
-// A custom type can be read only now, on the caller's thread, so such a line is formatted here, as LOG does it
-template <typename... D>
-void queue(const FmtArgs& args, uint8_t level)
-{
-    if constexpr (kLogMode == 0)
-        return;
-    else if constexpr ((isOther<D> || ...))
-    {
-        std::string text = args.format();
-        prefixLevel(text, level);
-        (LOG)(text);
-    }
-    else
-        queueRecord<D...>(args, level, std::index_sequence_for<D...> {});
-}
+private:
+    static constexpr size_t kOnStack = 16;
+    FmtArg onStack[kOnStack];
+    std::vector<FmtArg> onHeap;
+};
 
 template <typename... D>
 inline constexpr std::array<ArgInfo, sizeof...(D)> kInfos {argInfoOf<D>()...};
 
+// One call's arguments in its caller's frame, as printf's are: numbers copied, anything else by reference
 template <typename... D>
-inline constexpr Ops kOps {kInfos<D...>.data(), sizeof...(D), &queue<D...>, &format<D...>};
-
-// One copy per argument-type list builds the FmtArgs, so a call site only passes its values on, as to printf
-template <auto V, typename E, typename... D>
-NOINLINE void forward(E extra, const char* format, Kind kind, PassOf<D>... args)
+class Held
 {
-    const std::array<const void*, sizeof...(D)> values {static_cast<const void*>(&args)...};
-    V(extra, FmtArgs(format, kind, values.data(), kOps<D...>));
-}
+public:
+    FORCEINLINE explicit Held(PassOf<D>... args) : held(args...)
+    {
+        std::apply([this](const auto&... value) { values = {static_cast<const void*>(&value)...}; }, held);
+    }
 
-template <auto V, typename A, typename B, typename... D>
-NOINLINE void forward2(A a, B b, const char* format, Kind kind, PassOf<D>... args)
-{
-    const std::array<const void*, sizeof...(D)> values {static_cast<const void*>(&args)...};
-    std::invoke(V, a, b, FmtArgs(format, kind, values.data(), kOps<D...>));
-}
+    FORCEINLINE FmtArgs args(const char* format, Kind kind) const
+    {
+        return FmtArgs(format, kind, values.data(), kInfos<D...>.data(), sizeof...(D));
+    }
+
+private:
+    std::tuple<PassOf<D>...> held;
+    std::array<const void*, sizeof...(D)> values {};
+};
 
 } // namespace fmtdetail
 
@@ -520,12 +387,14 @@ NOINLINE void forward2(A a, B b, const char* format, Kind kind, PassOf<D>... arg
 template <auto V, typename E, typename... Args>
 FORCEINLINE void fmtForward(E extra, FmtString<Args...> format, const Args&... args)
 {
-    fmtdetail::forward<V, E, std::decay_t<const Args&>...>(extra, format.text, format.kind, args...);
+    const fmtdetail::Held<std::decay_t<const Args&>...> held(args...);
+    V(extra, held.args(format.text, format.kind));
 }
 
 // The same with two leading arguments; a member function takes its object first: fmtForward<&C::vlog>(this, level, ...)
 template <auto V, typename A, typename B, typename... Args>
 FORCEINLINE void fmtForward(A a, B b, FmtString<Args...> format, const Args&... args)
 {
-    fmtdetail::forward2<V, A, B, std::decay_t<const Args&>...>(a, b, format.text, format.kind, args...);
+    const fmtdetail::Held<std::decay_t<const Args&>...> held(args...);
+    std::invoke(V, a, b, held.args(format.text, format.kind));
 }
