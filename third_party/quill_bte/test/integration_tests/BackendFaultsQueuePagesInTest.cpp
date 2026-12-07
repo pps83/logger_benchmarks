@@ -57,7 +57,7 @@ TEST_CASE("backend_faults_in_the_pages_of_a_queue_made_without_prefault")
   options.initial_queue_capacity = capacity;
   options.prefault_queue = false;
   detail::ThreadContext* const thread_context = detail::get_scoped_thread_context_impl(options);
-  std::byte* const storage = thread_context->get_spsc_queue<FrontendOptions::queue_type>().producer().storage;
+  std::byte* const storage = thread_context->get_spsc_queue<FrontendOptions::queue_type>().producer_storage();
 
 #if defined(__linux__) || defined(_WIN32)
   REQUIRE_FALSE(page_is_resident(storage + capacity - 4096u));

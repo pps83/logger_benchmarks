@@ -40,15 +40,13 @@
   #include <unistd.h>
 #endif
 
+#if defined(__linux__)
+  #include <sys/mman.h>
+#endif
+
 #if defined(__APPLE__)
   #include <sys/sysctl.h>
   #include <sys/types.h>
-#endif
-
-#if defined(__x86_64__) || defined(_M_X64)
-  // _mm_lfence. Include explicitly; newer toolchains (e.g. gcc 16) no longer pull
-  // emmintrin.h in transitively through the other headers above
-  #include <emmintrin.h>
 #endif
 
 /**
@@ -61,10 +59,22 @@ inline uint64_t bench_clock() noexcept { return quill::detail::rdtsc(); }
  * Neither RDTSC on x86-64 nor CNTVCT_EL0 on AArch64 is a serializing read. Fence both sides so the
  * measured logging calls cannot move into or out of the timed region. Other targets, including
  * 32-bit x86 where SSE2 is not guaranteed, use quill::detail::rdtsc() unfenced.
+ *
+ * With GCC and Clang the fences and the read are one asm statement, so the compiler cannot put its
+ * own instructions between the read and the fence after it. _mm_lfence() orders only memory
+ * accesses for the compiler: GCC and Clang put the combining of the two halves of the counter,
+ * copies of the arguments and stack spills there, which delayed the timed calls, differently in
+ * each benchmark. MSVC has no inline assembly on x64, and its __rdtsc() always combines the halves
+ * before the fence, with the same two instructions.
  */
 inline uint64_t serialized_bench_clock() noexcept
 {
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__x86_64__)
+  uint64_t low;
+  uint64_t high;
+  __asm__ volatile("lfence\n\trdtsc\n\tlfence" : "=a"(low), "=d"(high) : : "memory");
+  return (high << 32) | low;
+#elif defined(_M_X64)
   _mm_lfence();
   uint64_t const timestamp = quill::detail::rdtsc();
   _mm_lfence();
@@ -286,19 +296,44 @@ inline size_t l2_cache_size() noexcept
  * Evicts the caller's L1 and L2 caches by reading one byte of every cache line of a private
  * buffer four times the size of L2 (at least 4 MiB). The logger's data is then served from L3
  * or memory, as on a busy thread that logs every few events.
+ *
+ * The buffer is in 2 MiB pages when the system has them: Linux once hugetlbfs pages are reserved
+ * (sysctl vm.nr_hugepages), Windows for a user who holds the "Lock pages in memory" privilege.
+ * The sweep then reads a few pages, and leaves the logger's address translations in the TLB.
+ * Otherwise the buffer is a default allocation, mostly in 4 KiB pages (Linux transparent huge
+ * pages can back part of it): in 4 KiB pages the sweep reads more than a thousand pages, and in
+ * some runs, depending on where the buffer and the logger fall, also evicts some of the logger's
+ * address translations, which makes those runs slower.
  */
 class CacheSweeper
 {
 public:
   CacheSweeper()
-    : _size((std::max)(size_t{4} * 1024 * 1024, 4 * l2_cache_size())), _buffer(new char[_size])
+    : _size((std::max)(size_t{4} * 1024 * 1024, 4 * l2_cache_size())), _buffer(allocate_large_pages(_size))
   {
+    if (!_buffer)
+    {
+      _default_allocation.reset(new char[_size]);
+      _buffer = _default_allocation.get();
+    }
+
     // Touch every page so the sweep never faults
     for (size_t i = 0; i < _size; i += 64)
     {
       _buffer[i] = static_cast<char>(i);
     }
   }
+
+  ~CacheSweeper()
+  {
+    if (!_default_allocation)
+    {
+      free_large_pages(_buffer, _size);
+    }
+  }
+
+  CacheSweeper(CacheSweeper const&) = delete;
+  CacheSweeper& operator=(CacheSweeper const&) = delete;
 
   void sweep() noexcept
   {
@@ -311,6 +346,11 @@ public:
   }
 
   size_t size() const noexcept { return _size; }
+
+  /**
+   * True when the buffer is in 2 MiB pages, false when it is a default allocation
+   */
+  bool large_pages() const noexcept { return !_default_allocation; }
 
   /**
    * The median time in ns to reload a cache line read before a sweep, measured with a chain of
@@ -356,8 +396,62 @@ public:
   }
 
 private:
+  static size_t round_up_to_large_pages(size_t size) noexcept
+  {
+    return ((size + large_page_size - 1) / large_page_size) * large_page_size;
+  }
+
+  /**
+   * A buffer of size bytes in 2 MiB pages, or nullptr when the system has none to give and on
+   * systems other than Linux and Windows
+   */
+  static char* allocate_large_pages([[maybe_unused]] size_t size) noexcept
+  {
+#if defined(_WIN32)
+    // A user who holds the privilege still has to enable it in the process
+    HANDLE token;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &token))
+    {
+      TOKEN_PRIVILEGES privileges{};
+      privileges.PrivilegeCount = 1;
+      privileges.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+      if (LookupPrivilegeValueA(nullptr, "SeLockMemoryPrivilege", &privileges.Privileges[0].Luid))
+      {
+        AdjustTokenPrivileges(token, FALSE, &privileges, 0, nullptr, nullptr);
+      }
+      CloseHandle(token);
+    }
+
+    if (GetLargePageMinimum() != large_page_size)
+    {
+      return nullptr;
+    }
+    return static_cast<char*>(VirtualAlloc(nullptr, round_up_to_large_pages(size),
+                                           MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE));
+#elif defined(__linux__)
+    // MAP_HUGE_2MB, which older libc headers do not define: log2 of the page size << 26
+    void* const buffer = mmap(nullptr, round_up_to_large_pages(size), PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | (21 << 26), -1, 0);
+    return (buffer != MAP_FAILED) ? static_cast<char*>(buffer) : nullptr;
+#else
+    return nullptr;
+#endif
+  }
+
+  static void free_large_pages([[maybe_unused]] char* buffer, [[maybe_unused]] size_t size) noexcept
+  {
+#if defined(_WIN32)
+    VirtualFree(buffer, 0, MEM_RELEASE);
+#elif defined(__linux__)
+    munmap(buffer, round_up_to_large_pages(size));
+#endif
+  }
+
+  static constexpr size_t large_page_size = size_t{2} * 1024 * 1024;
+
   size_t _size;
-  std::unique_ptr<char[]> _buffer;
+  char* _buffer;
+  std::unique_ptr<char[]> _default_allocation;
   std::atomic<char> _sink{0};
 };
 
@@ -481,10 +575,26 @@ inline void wait_for_all_threads_to_start(std::atomic<size_t>& started_threads, 
  */
 constexpr size_t payload_count = 64;
 
+/**
+ * The arguments of the multi_str payload: a uint64_t, a double, two std::string too long for the
+ * short string optimization, the third string logged as a std::string_view, and a char const*
+ */
+struct BenchMultiStr
+{
+  uint64_t req_id;
+  double latency_ms;
+  std::string endpoint;
+  std::string trace_id;
+  std::string region_owner;
+  char const* status;
+};
+
 #if defined(BENCH_VECTOR_LARGESTR)
 using bench_payload_t = std::vector<std::string>;
 #elif defined(BENCH_INT_INT_LARGESTR)
 using bench_payload_t = std::string;
+#elif defined(BENCH_MULTI_STR)
+using bench_payload_t = BenchMultiStr;
 #else
 using bench_payload_t = double;
 #endif
@@ -500,6 +610,13 @@ inline std::vector<bench_payload_t> make_payloads([[maybe_unused]] size_t thread
   std::mt19937 gen{static_cast<std::mt19937::result_type>(0xc001'c0deu + thread_num)};
   std::uniform_int_distribution<int> length_dist(50, 60); // large strings
   std::uniform_int_distribution<int> char_dist(65, 90);   // ASCII uppercase letters
+#elif defined(BENCH_MULTI_STR)
+  static constexpr std::array<char const*, 4> endpoints{
+    "/api/v2/upload/execute/", "/api/v2/upload/cancel/", "/api/v2/documents/query/",
+    "/api/v2/auth/precheck/"};
+  static constexpr std::array<char const*, 4> regions{"us-east-1", "eu-west-1", "ap-northeast-1",
+                                                      "us-west-2"};
+  static constexpr std::array<char const*, 4> statuses{"ACCEPTED", "PASSED", "PENDING", "REJECTED"};
 #endif
 
   for (size_t i = 0; i < payload_count; ++i)
@@ -520,6 +637,17 @@ inline std::vector<bench_payload_t> make_payloads([[maybe_unused]] size_t thread
     std::string v{"Lorem ipsum dolor sit amet, consectetur "};
     v += std::to_string(i);
     payloads.push_back(std::move(v));
+#elif defined(BENCH_MULTI_STR)
+    BenchMultiStr ev;
+    ev.req_id = 50'000'000ull + (thread_num * 1'000'000ull) + i;
+    ev.latency_ms = 0.125 + (0.01 * static_cast<double>(i));
+    ev.endpoint = std::string{endpoints[i & 3u]} + std::to_string(1000u + i);
+    char trace_buf[48];
+    std::snprintf(trace_buf, sizeof(trace_buf), "7f3c9a12-4b8e-4d1a-9f02-%012zu", 100000u + i);
+    ev.trace_id = trace_buf;
+    ev.region_owner = regions[(i >> 2u) & 3u];
+    ev.status = statuses[(i >> 4u) & 3u];
+    payloads.push_back(std::move(ev));
 #else
     payloads.push_back(static_cast<double>(i) + (0.1 * static_cast<double>(i)));
 #endif
@@ -551,6 +679,25 @@ inline void touch_payload(bench_payload_t const& payload, size_t volatile& sink)
     sum += static_cast<unsigned char>(c);
   }
   sink = sum;
+#elif defined(BENCH_MULTI_STR)
+  size_t sum = static_cast<size_t>(payload.req_id);
+  for (char c : payload.endpoint)
+  {
+    sum += static_cast<unsigned char>(c);
+  }
+  for (char c : payload.trace_id)
+  {
+    sum += static_cast<unsigned char>(c);
+  }
+  for (char c : payload.region_owner)
+  {
+    sum += static_cast<unsigned char>(c);
+  }
+  for (char const* p = payload.status; *p != '\0'; ++p)
+  {
+    sum += static_cast<unsigned char>(*p);
+  }
+  sink = sum;
 #else
   sink = static_cast<size_t>(payload);
 #endif
@@ -570,20 +717,24 @@ struct SampleMode
  * The timed region: CallsPerSample calls between two reads of the benchmark clock. Returns the
  * ticks between the two reads.
  *
- * It is a function of its own, never inlined, so that nothing of the harness is in the timed
+ * It is a function of its own, never inlined, to keep the harness's own work out of the timed
  * region:
  * - What the calls need from the harness arrives in registers, as arguments. Inlined into the
  *   benchmark loop, the compiler kept the number of calls per sample on the stack for some
  *   libraries and read it back between the two timestamps, from a cache line that the cold
  *   scenarios had evicted.
  * - The number of calls is a constant: with one call per sample the region is the call alone,
- *   without the branches of a loop around it.
+ *   without the branches of a loop around it. With several calls the compiler can still keep the
+ *   loop counter on the stack, as it can at an application's call site in a loop.
  * - The region is compiled the same way whatever the rest of the harness does.
  */
 template <size_t CallsPerSample, typename TLogFunc>
 BENCH_NOINLINE uint64_t bench_timed_calls(TLogFunc const& log_func, size_t i, bench_payload_t const& v)
 {
-  uint64_t const start = serialized_bench_clock();
+  // A volatile, so every benchmark stores the start to the stack once, after the fence. Otherwise
+  // the compiler keeps it in a register or spills it, depending on the registers the calls need,
+  // and MSVC can spill it before the fence.
+  uint64_t volatile start = serialized_bench_clock();
   for (size_t j = 0; j < CallsPerSample; ++j)
   {
     log_func(i, j, v);
@@ -611,6 +762,13 @@ inline void run_log_benchmark(size_t num_iterations, SampleMode mode, TOnThreadS
   if (mode.cold)
   {
     sweeper = std::make_unique<CacheSweeper>();
+
+    // Checked on the buffer and the CPU of the samples, before the logger runs. The cold scenarios
+    // run one thread.
+    std::cout << "Cold cache check: sweeping " << sweeper->size() / 1024 << " KiB in "
+              << (sweeper->large_pages() ? "2 MiB pages" : "the default allocation")
+              << ", a line read before the sweep reloads in "
+              << sweeper->reload_latency_ns(ns_per_tick) << " ns (median)\n";
   }
 
   on_thread_start();
@@ -689,14 +847,6 @@ inline void run_benchmark_mode(char const* benchmark_name, SampleMode mode, int3
 
   double const ns_per_tick = ns_per_bench_clock_tick();
   warn_if_coarse_bench_clock(ns_per_tick, CallsPerSample);
-
-  if (mode.cold)
-  {
-    CacheSweeper sweeper;
-    std::cout << "Cold cache check: sweeping " << sweeper.size() / 1024
-              << " KiB, a line read before the sweep reloads in "
-              << sweeper.reload_latency_ns(ns_per_tick) << " ns (median)\n";
-  }
 
   std::vector<std::vector<double>> latencies(thread_count_size);
   std::vector<std::thread> threads;

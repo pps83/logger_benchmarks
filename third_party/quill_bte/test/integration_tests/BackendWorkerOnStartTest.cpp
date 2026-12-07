@@ -69,20 +69,19 @@ TEST_CASE("backend_worker_on_start")
   bo.backend_worker_on_start = create_compact_logger;
   Backend::start(bo);
 
-  detail::QueueProducer<size_t>& producer = detail::get_local_thread_context<FrontendOptions>()
-                                              ->get_spsc_queue<FrontendOptions::queue_type>()
-                                              .producer();
+  auto& queue = detail::get_local_thread_context<FrontendOptions>()->get_spsc_queue<FrontendOptions::queue_type>();
+  detail::BoundedSPSCQueue::Writer& writer = queue.producer_writer();
   size_t constexpr size = detail::align_queue_record_size(2 * sizeof(uint64_t) + sizeof(uint32_t));
-  REQUIRE_GE(producer.reader_pos_cache_plus_capacity - producer.writer_pos, size);
-  std::byte* record = producer.storage + (producer.writer_pos & producer.mask);
+  REQUIRE_GE(writer.reader_pos_cache_plus_capacity - writer.writer_pos, size);
+  std::byte* record = queue.producer_storage() + (writer.writer_pos & queue.producer_mask());
   uint64_t const timestamp = detail::rdtsc();
   uint64_t const tag = 1;
   uint32_t const value = 7;
   std::memcpy(record, &timestamp, sizeof(timestamp));
   std::memcpy(record + sizeof(uint64_t), &tag, sizeof(tag));
   std::memcpy(record + 2 * sizeof(uint64_t), &value, sizeof(value));
-  producer.writer_pos += size;
-  producer.atomic_writer_pos.store(producer.writer_pos, std::memory_order_release);
+  writer.writer_pos += size;
+  queue.producer_atomic_writer_pos().store(writer.writer_pos, std::memory_order_release);
 
   REQUIRE(Backend::flush_all(std::chrono::seconds{10}));
 

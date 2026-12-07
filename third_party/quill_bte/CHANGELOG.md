@@ -148,6 +148,8 @@
   strings of printable ASCII that have only `{}` fields and a `BackendOptions::check_printable_char`
   that accepts printable ASCII, such as the default one.
 - Increased backend throughput when records of several logging threads are waiting to be written.
+- Increased backend throughput for the macro-free functions such as `quill::info()` with a literal
+  format string in C++20, especially when several threads log.
 - Increased backend throughput when logging named arguments, with `{name}` fields in format strings,
   the `LOGJ_*` macros or the macro-free functions, and with the `%(named_args)` pattern attribute.
 - Increased the throughput of `JsonFileSink` and `JsonConsoleSink` on x86-64. The format string of a
@@ -157,6 +159,13 @@
   new line suffix.
 - With clang-cl, the log macros and the backend now give the compiler their branch hints, as with
   clang and GCC on other platforms.
+- Reduced the latency of log statements with the unbounded queue types of `FrontendOptions::queue_type`,
+  which include the default, most of all on a thread that has not logged for a while.
+- Reduced the latency of log statements with a string literal or `char` array argument of up to 32
+  bytes, such as `LOG_INFO(logger, "{}", "connection accepted")`, which is now copied whole without
+  measuring its string. Such a `char[N]` argument now takes `N + 1` bytes in the queue, also when its
+  string is shorter.
+- The macro-free logging functions, such as `quill::info()`, generate less code at each call site.
 
 ### Bug Fixes
 
