@@ -17,7 +17,6 @@
 #include <chrono>
 #include <exception>
 #include <memory>
-#include <mutex>
 #include <new>
 #include <string>
 #include <thread>
@@ -111,7 +110,8 @@ static_assert(sizeof(LongBlock) <= kLongBlockHeader);
 
 struct LongRing
 {
-    std::mutex lock;
+    // A spin lock, as gQueuesLock: a LOG may come before constructors run, and std::mutex is not constinit everywhere
+    std::atomic_flag lock;
     std::atomic<unsigned char*> storage {nullptr}; // made under the lock, read without it by whoever gives room back
     // Counted from the ring's start without wrapping: the oldest block not given back, and where the next one starts
     size_t read = 0;
@@ -121,6 +121,30 @@ struct LongRing
     size_t serving = 0;
 };
 static constinit LongRing gLongRing;
+
+struct LongRingLock
+{
+    LongRingLock()
+    {
+        take();
+    }
+    ~LongRingLock()
+    {
+        gLongRing.lock.clear(std::memory_order_release);
+    }
+    // Lets the other LOGs take the lock, and takes it again
+    void pause()
+    {
+        gLongRing.lock.clear(std::memory_order_release);
+        std::this_thread::yield();
+        take();
+    }
+    static void take()
+    {
+        while (gLongRing.lock.test_and_set(std::memory_order_acquire))
+            std::this_thread::yield();
+    }
+};
 
 // The long records larger than the ring, or made when its room could not be waited for, on the heap; in bytes
 static constinit std::atomic<size_t> gHeapRecordBytes {0};
@@ -1392,7 +1416,7 @@ static bool mayWaitForLongRoom()
 // A block in the ring, or null for a record that cannot wait; waiting LOGs take room in turn: none passes a large one
 static unsigned char* takeLongRoom(size_t need)
 {
-    std::unique_lock lock(gLongRing.lock);
+    LongRingLock lock;
     if (gLongRing.serving == gLongRing.nextTicket)
     {
         if (unsigned char* record = takeLongBlock(need))
@@ -1413,9 +1437,7 @@ static unsigned char* takeLongRoom(size_t need)
                 return record;
             }
         }
-        lock.unlock();
-        std::this_thread::yield();
-        lock.lock();
+        lock.pause();
     }
 }
 
