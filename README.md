@@ -14,10 +14,10 @@ replaces Quill's front end.
   backtest-engine's tests check the disassembly of the Release builds for that.
 - Text that is not a literal (a `std::string`) costs one call: the call site passes its pointer and size to one
   shared function that copies it. Quill copies the text inline at the call site, so bte is usually a little slower
-  than Quill in the std::string table. This is on purpose: bte's call site is much smaller (the last table below),
-  and a very large text cannot be copied inline anyway, because the room for it must first
-  be checked and, when the queue is full, waited for.
-- The call site is optimized for size (the last table below).
+  than Quill in the std::string table. This is on purpose: bte's call site is much smaller (the tables under "Code
+  size" below), and a very large text cannot be copied inline anyway, because the room for it must first be checked
+  and, when the queue is full, waited for.
+- The call site is optimized for size (the tables under "Code size" below).
 - bte counts a line equal to its thread's previous one instead of writing it again. No other logger here does that,
   so the benchmarks build bte without it (`DISABLE_LOG_REPEAT_CHECK`), except "bte, repeated line counted" in the
   table of the same line logged again.
@@ -211,29 +211,41 @@ own, compiled for Release with no security cookie, stack protector or control-fl
 branches; calls are the functions it can call, each counted once. bte's one call is taken only when the queue has no
 room (and, for the `std::string`, the copy); spdlog formats the line on the calling thread, in the function it calls.
 
-| Logger | Line | Bytes | Instructions | Branches | Calls |
-|---|---|---:|---:|---:|---:|
-| bte | int, int, double | 151 | 37 | 1 | 1 |
-| Quill | int, int, double | 296 | 66 | 6 | 2 |
-| Quill, TSC clock type | int, int, double | 265 | 58 | 4 | 1 |
-| fmtlog | int, int, double | 191 | 44 | 3 | 2 |
-| spdlog | int, int, double | 125 | 26 | 0 | 1 |
-| g3log | int, int, double | 241 | 50 | 1 | 6 |
-| MS BinLog | int, int, double | 1906 | 346 | 16 | 18 |
-| bte | int, int, std::string | 61 | 16 | 1 | 1 |
-| Quill | int, int, std::string | 462 | 109 | 9 | 4 |
-| Quill, TSC clock type | int, int, std::string | 440 | 101 | 7 | 3 |
-| fmtlog | int, int, std::string | 215 | 61 | 4 | 3 |
-| spdlog | int, int, std::string | 115 | 24 | 0 | 1 |
-| g3log | int, int, std::string | 225 | 54 | 2 | 6 |
-| MS BinLog | int, int, std::string | 1998 | 368 | 18 | 19 |
-| bte | int, int, literal | 164 | 39 | 1 | 1 |
-| Quill | int, int, literal | 730 | 165 | 13 | 9 |
-| Quill, TSC clock type | int, int, literal | 664 | 152 | 11 | 8 |
-| fmtlog | int, int, literal | 205 | 46 | 3 | 2 |
-| spdlog | int, int, literal | 122 | 25 | 0 | 1 |
-| g3log | int, int, literal | 225 | 47 | 1 | 5 |
-| MS BinLog | int, int, literal | 2017 | 359 | 16 | 18 |
+#### int, int, double
+
+| Logger | Bytes | Instructions | Branches | Calls |
+|---|---:|---:|---:|---:|
+| bte | 151 | 37 | 1 | 1 |
+| Quill | 296 | 66 | 6 | 2 |
+| Quill, TSC clock type | 265 | 58 | 4 | 1 |
+| fmtlog | 191 | 44 | 3 | 2 |
+| spdlog | 125 | 26 | 0 | 1 |
+| g3log | 241 | 50 | 1 | 6 |
+| MS BinLog | 1906 | 346 | 16 | 18 |
+
+#### int, int, std::string
+
+| Logger | Bytes | Instructions | Branches | Calls |
+|---|---:|---:|---:|---:|
+| bte | 61 | 16 | 1 | 1 |
+| Quill | 462 | 109 | 9 | 4 |
+| Quill, TSC clock type | 440 | 101 | 7 | 3 |
+| fmtlog | 215 | 61 | 4 | 3 |
+| spdlog | 115 | 24 | 0 | 1 |
+| g3log | 225 | 54 | 2 | 6 |
+| MS BinLog | 1998 | 368 | 18 | 19 |
+
+#### int, int, literal
+
+| Logger | Bytes | Instructions | Branches | Calls |
+|---|---:|---:|---:|---:|
+| bte | 164 | 39 | 1 | 1 |
+| Quill | 730 | 165 | 13 | 9 |
+| Quill, TSC clock type | 664 | 152 | 11 | 8 |
+| fmtlog | 205 | 46 | 3 | 2 |
+| spdlog | 122 | 25 | 0 | 1 |
+| g3log | 225 | 47 | 1 | 5 |
+| MS BinLog | 2017 | 359 | 16 | 18 |
 
 ## Quick Start
 
