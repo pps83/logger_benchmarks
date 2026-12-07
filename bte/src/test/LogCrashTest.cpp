@@ -138,3 +138,39 @@ TEST_F(LogCrashTest, FlushOnTerminate)
     "");
     EXPECT_TRUE(logFileContains("LOG_CRASH_MARKER_TERMINATE"));
 }
+
+#ifndef NDEBUG
+struct LoggingValue
+{
+};
+
+template <>
+struct std::formatter<LoggingValue> : std::formatter<int>
+{
+    template <typename Context>
+    auto format(const LoggingValue&, Context& context) const
+    {
+        LOG("LOG_CRASH_MARKER_FORMATTER");
+        return std::formatter<int>::format(0, context);
+    }
+};
+
+static void logFromHook(uint32_t, std::string_view, std::string_view message)
+{
+    if (message == "LOG_CRASH_MARKER_HOOK")
+        LOG("LOG_CRASH_MARKER_FROM_HOOK");
+}
+
+TEST_F(LogCrashTest, LogFromAFormatterOrTheLineHookAbortsADebugBuild)
+{
+    EXPECT_DEATH(LOG("{}", LoggingValue {}), "must not log");
+    EXPECT_DEATH(LLOG("{}", LoggingValue {}), "must not log");
+    EXPECT_DEATH(
+    {
+        setLogLineHook(logFromHook);
+        LOG("LOG_CRASH_MARKER_HOOK");
+        LOG();
+    },
+    "must not log");
+}
+#endif

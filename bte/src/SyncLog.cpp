@@ -4,6 +4,7 @@
 #include "date.h"
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <algorithm>
@@ -477,7 +478,11 @@ void writeLogLine(char* line, size_t size, long long epochMicro, const LogThread
     }
     if (const LogLineHook hook = gLogLineHook.load(std::memory_order_acquire))
     {
-        hook(thread.id, thread.name(), std::string_view(line, size).substr(kLogPrefixSize, size - kLogPrefixSize - 1));
+        const std::string_view message(line + kLogPrefixSize, size - kLogPrefixSize - 1);
+        {
+            const logdetail::CallbackRun callback;
+            hook(thread.id, thread.name(), message);
+        }
         unlockLog();
         return;
     }
@@ -802,17 +807,17 @@ static void writeLlogRecord(const unsigned char* record, size_t size)
     }
 }
 
+void logdetail::logFromCallback()
+{
+    fputs("LOG called from a std::formatter or the line hook, which must not log\n", stderr);
+    abort();
+}
+
 void logdetail::submitLlog(const unsigned char* record, size_t size)
 {
     countLogCppCall();
     if (syncLinesDropped())
         return;
-    alignas(uint64_t) unsigned char copy[kStackRecordMax];
-    if (record == tSlowRecord)
-    {
-        memcpy(copy, record, size);
-        record = copy;
-    }
     if (const LlogRecordSink sink = gLlogSink.load(std::memory_order_acquire))
     {
         sink(record, size);

@@ -9,6 +9,7 @@ void logdetail::formatFmt(std::string& out, std::string_view format, std::format
     out.clear();
     try
     {
+        const CallbackRun callback;
         std::vformat_to(std::back_inserter(out), format, args);
     }
     catch (const std::exception& error)

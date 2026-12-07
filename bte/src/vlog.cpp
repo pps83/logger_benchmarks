@@ -86,6 +86,10 @@ static void writeArgs(unsigned char* at, uint64_t time, const FmtArgs& args, con
 
 void FmtArgs::queue(uint8_t level) const
 {
+#ifndef NDEBUG
+    if (logdetail::tInCallback)
+        logdetail::logFromCallback();
+#endif
     // Each text is measured once: a C string's length is a pass over it
     ArgText textsOnStack[16];
     std::vector<ArgText> textsOnHeap(count > std::size(textsOnStack) ? count : 0);

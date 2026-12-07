@@ -1003,8 +1003,26 @@ FORCEINLINE void submitBuilt(const unsigned char* record, size_t size)
 // A text record built outside the ring is at most this long
 constexpr size_t kStackRecordMax = 512;
 
-// A record that missed the ring, per thread so a LOG needs no stack frame; its readers copy it: a nested LOG reuses it
+// A record that missed the ring, per thread so a LOG needs no stack frame
 alignas(uint64_t) inline constinit thread_local unsigned char tSlowRecord[kStackRecordMax] {};
+
+// Set while the logger runs the program's own code, a std::formatter or the line hook, which must not log
+inline constinit thread_local bool tInCallback = false;
+
+struct CallbackRun
+{
+    CallbackRun()
+    {
+        tInCallback = true;
+    }
+    ~CallbackRun()
+    {
+        tInCallback = false;
+    }
+};
+
+// A LOG from such code, which a debug build stops at
+NORETURN void logFromCallback();
 
 template <typename... F>
 constexpr bool hasText = (std::is_same_v<F, std::string_view> || ...);
@@ -1054,6 +1072,10 @@ NOINLINE void submitHeapRecord(uint64_t tag, size_t size, F... fields)
 template <bool Llog, typename... F>
 FORCEINLINE void recordFields(const Site& site, F... fields)
 {
+#ifndef NDEBUG
+    if (tInCallback)
+        logFromCallback();
+#endif
     const uint64_t tag = recordTag(site);
     Writer& writer = *tWriter;
     if constexpr (!Llog && kLogRepeatCheck)

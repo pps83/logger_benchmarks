@@ -358,7 +358,7 @@ static constinit thread_local bool tLoggerThread = false;
 static constinit std::atomic_flag gQueuesLock;
 static constinit thread_local bool tHoldsQueuesLock = false;
 
-// Recursive, so a thread holding it can still log, as a formatter of its unread records may
+// Recursive: refreshFastRoom holds it around prepareWrite, which takes it too
 struct QueuesLock
 {
     const bool taken = !tHoldsQueuesLock;
@@ -1388,12 +1388,6 @@ FIRST_LOG_CODE unsigned char* logdetail::reserve(size_t size)
 FIRST_LOG_CODE void logdetail::submitRecord(const unsigned char* record, size_t size)
 {
     countLogCppCall();
-    alignas(uint64_t) unsigned char copy[kStackRecordMax];
-    if (record == tSlowRecord)
-    {
-        memcpy(copy, record, size);
-        record = copy;
-    }
     unsigned char* at = roomFor(size);
     if (at == nullptr)
     {
