@@ -12,11 +12,11 @@ math(EXPR fmtLlogAdds "${LLOG_FMT_SIZE} - ${PRINTF_SIZE}")
 math(EXPR fmtLogAdds "${LOG_FMT_SIZE} - ${PRINTF_SIZE}")
 set(sizes "LLOG adds ${llogAdds} bytes to a program with printf, LOG ${logAdds}; with a {} format ${fmtLlogAdds} and \
 ${fmtLogAdds}")
-# The async logger is about what LOG adds over LLOG: with a {} format LLOG must still be without most of it
+# The async logger is about what LOG adds over LLOG; std::format can share library code with it, as libstdc++ does
 math(EXPR llogAddsTimesFour "${llogAdds} * 4")
 math(EXPR asyncLogger "${LOG_SIZE} - ${LLOG_SIZE}")
-math(EXPR fmtAsyncLoggerTimesTwo "(${LOG_FMT_SIZE} - ${LLOG_FMT_SIZE}) * 2")
-if (llogAddsTimesFour GREATER logAdds OR fmtAsyncLoggerTimesTwo LESS asyncLogger)
+math(EXPR fmtAsyncLoggerTimesFour "(${LOG_FMT_SIZE} - ${LLOG_FMT_SIZE}) * 4")
+if (llogAddsTimesFour GREATER logAdds OR fmtAsyncLoggerTimesFour LESS asyncLogger)
   message(FATAL_ERROR "LogSizeCheck: ${sizes}")
 endif()
 message("LogSizeCheck: ${sizes}")
