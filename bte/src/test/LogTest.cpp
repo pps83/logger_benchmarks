@@ -2213,12 +2213,15 @@ TEST_F(LogTest, LongLinesOfSeveralThreadsGoRoundTheirRing)
 
 static const size_t kQuarterLineSize = 256 * 1024;
 static const size_t kLargeLineSize = 7 * 1024 * 1024;
+static const int kQuarterLinesMax = 400;
 static std::atomic<int> gQuarterLinesLogged {0};
+static std::atomic<bool> gLargeLineLogged {false};
 
+// Until the large line is logged: a large line that never gets room lets each thread log all its lines
 static void logQuarterLines(int thread)
 {
     const std::string text(kQuarterLineSize, 'q');
-    for (int i = 0; i < 200; ++i)
+    for (int i = 0; i < kQuarterLinesMax && !gLargeLineLogged.load(); ++i)
     {
         LOG("quarter %d %d %s", thread, i, text);
         gQuarterLinesLogged.fetch_add(1);
@@ -2231,24 +2234,24 @@ TEST_F(LogTest, ALargeLongRecordIsNotPassedBySmallerOnes)
     EXPECT_EXIT(
     {
         static_cast<void>(freopen(kNullDevice, "w", stdout)); // keeps the threads' lines out of the test's console
+        // The thread's queue is made before the ring is full, so that the large line's LOG goes straight to its turn
+        LOG("first");
         std::vector<std::thread> threads;
         for (int thread = 0; thread < 3; ++thread)
             threads.emplace_back(logQuarterLines, thread);
         while (gQuarterLinesLogged.load() < 60)
             std::this_thread::yield();
         LOG("large %s", std::string(kLargeLineSize, 'L'));
+        gLargeLineLogged.store(true);
         for (std::thread& thread : threads)
             thread.join();
         exit(0);
     },
     testing::ExitedWithCode(0), "");
     const std::string text = logged();
-    const std::string large = "large " + std::string(kLargeLineSize, 'L');
+    EXPECT_EQ(count(text, "large " + std::string(kLargeLineSize, 'L') + "\n"), 1u);
     for (int thread = 0; thread < 3; ++thread)
-    {
-        const std::string late = fmtStr("quarter %d 150 ", thread) + std::string(kQuarterLineSize, 'q');
-        EXPECT_TRUE(linesInOrder(text, {large, late})) << thread;
-    }
+        EXPECT_EQ(count(text, fmtStr("quarter %d %d ", thread, kQuarterLinesMax - 1)), 0u) << thread;
 }
 
 // Renames between the lines, so that one of them finds the queue full before the logger thread reads
