@@ -997,8 +997,14 @@ FIRST_LOG_CODE void logdetail::placeBuilt(unsigned char* at, size_t size)
 {
     Writer& writer = *tWriter;
     writer.last.store(at, std::memory_order_relaxed);
+    unsigned char* const end = at + ringSize(size);
+    const bool inFastRoom = at == writer.next && end <= writer.safeEnd.load(std::memory_order_relaxed);
     publish(writer, size);
-    refreshFastRoom();
+    // As LOG's own records: the queues' lock only when the record leaves the fast room
+    if (inFastRoom)
+        writer.next = end;
+    else
+        refreshFastRoom();
 }
 
 // Timed again as it is placed: Quill orders the queues' records by time, and making a queue takes up to 200 us
@@ -1027,6 +1033,29 @@ void logdetail::submitBuiltRecord(const unsigned char* record, size_t size)
         return;
     }
     placeRecord(at, record, size);
+}
+
+// Its caller wrote it at the writer's next, as LOG writes its own records
+void logdetail::placeAtNext(unsigned char* at, size_t size)
+{
+    countLogCppCall();
+    Writer& writer = *tWriter;
+    unsigned char* last = lastRecord(writer);
+    if (kLogRepeatCheck && repeatsLast(writer, last, at, size))
+    {
+        addRepeat(last, timestamp());
+        return;
+    }
+    unsigned char* const end = at + ringSize(size);
+    if (end > writer.safeEnd.load(std::memory_order_relaxed))
+    {
+        afterFastWrite(at, size);
+        return;
+    }
+    writer.next = end;
+    if constexpr (kLogRepeatCheck)
+        writer.last.store(at, std::memory_order_relaxed);
+    publish(writer, size);
 }
 
 // LLOG's record, built on its caller's stack, goes into the thread's queue as LOG's record would

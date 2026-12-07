@@ -983,6 +983,8 @@ void flushLog();
 FIRST_LOG_CODE void submitRecord(const unsigned char* record, size_t size);
 // A record built whole before its room is asked for, as vLOG builds one: a repeat of the last record is counted
 void submitBuiltRecord(const unsigned char* record, size_t size);
+// A record of up to kFastRecordMax bytes its caller wrote at the writer's next: a repeat is counted
+void placeAtNext(unsigned char* at, size_t size);
 // An LLOG record goes to the async logger while it runs, else it is written synchronously
 void submitLlog(const unsigned char* record, size_t size);
 void llogText(std::string_view text);
