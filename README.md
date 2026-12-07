@@ -13,7 +13,10 @@ replaces Quill's front end.
   and string literals cost no call; a literal is stored as its address, with no copy and no length taken.
   backtest-engine's tests check the disassembly of the Release builds for that.
 - Text that is not a literal (a `std::string`) costs one call: the call site passes its pointer and size to one
-  shared function that copies it. This keeps the call site small; Quill copies the text inline.
+  shared function that copies it. Quill copies the text inline at the call site, so bte is usually a little slower
+  than Quill in the std::string table. This is on purpose: bte's call site is much smaller (the last table below),
+  and a very large text cannot be copied inline anyway, because the room for it must first
+  be checked and, when the queue is full, waited for.
 - The call site is optimized for size (the last table below).
 - bte counts a line equal to its thread's previous one instead of writing it again. No other logger here does that,
   so the benchmarks build bte without it (`DISABLE_LOG_REPEAT_CHECK`), except "bte, repeated line counted" in the
