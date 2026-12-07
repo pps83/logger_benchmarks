@@ -32,6 +32,7 @@ FILES = [
     "src/libdivide.h",
     "src/log.cpp",
     "src/log.h",
+    "src/logfmt.cpp",
     "src/logfmt.h",
     "src/random.cpp",
     "src/random.h",

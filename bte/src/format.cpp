@@ -4,8 +4,6 @@
 #include <assert.h>
 #include <stdarg.h>
 #include <stdio.h>
-#include <format>
-#include <iterator>
 #include <stdexcept>
 
 #undef fmtStr
@@ -161,24 +159,4 @@ void logdetail::appendQuoted(std::string& out, std::string_view text)
 void logdetail::appendQuoted(BoundedText& out, std::string_view text)
 {
     appendQuotedTo(out, text);
-}
-
-// The one catch of a formatter's exception, on any thread: the log names the format, and the exception goes on
-void logdetail::formatFmt(std::string& out, std::string_view format, std::format_args args)
-{
-    out.clear();
-    try
-    {
-        std::vformat_to(std::back_inserter(out), format, args);
-    }
-    catch (const std::exception& error)
-    {
-        writeFormatException(format, error.what());
-        throw;
-    }
-    catch (...)
-    {
-        writeFormatException(format, nullptr);
-        throw;
-    }
 }

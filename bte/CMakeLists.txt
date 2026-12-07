@@ -17,6 +17,7 @@ function(bte_log_library NAME)
         src/SyncLog.cpp
         src/format.cpp
         src/log.cpp
+        src/logfmt.cpp
         src/sysutil.cpp
         src/time.cpp
         src/time_tsc.cpp

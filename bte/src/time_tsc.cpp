@@ -130,29 +130,29 @@ static void initTscWin10()
 
     const uint32_t kernel_major = *(uint32_t*)(SharedUserData + 0x026c);
     if (kernel_major != 10)
-        throw_runtime_error("Error: wrong kernel major: %u", kernel_major);
+        throwRuntimeErrorMessage(fmtStr("Error: wrong kernel major: %u", kernel_major));
     const uint32_t win_10_build_number = *(uint32_t*)(SharedUserData + 0x0260);
     if (win_10_build_number <= 14393)
-        throw_runtime_error("Error: wrong build number: %u", win_10_build_number);
+        throwRuntimeErrorMessage(fmtStr("Error: wrong build number: %u", win_10_build_number));
     const uint8_t flags = *(SharedUserData + 0x3c6);
     const uint8_t bypass_syscall = flags & 0x1;
     const uint8_t use_hypervisor_page = flags & 0x2;
     const uint8_t use_rdtscp = flags & 0x80;
     if (!bypass_syscall || !use_hypervisor_page || !use_rdtscp)
-        throw_runtime_error("Error: wrong tsc flags");
+        throwRuntimeErrorMessage("Error: wrong tsc flags");
 
     LONG(NTAPI * NtQuerySystemInformation)(ULONG, PVOID, ULONG, PULONG);
     if (!GetProcAddr("ntdll.dll", "NtQuerySystemInformation", NtQuerySystemInformation))
-        throw_runtime_error("Error: bad RtlpHypervisorSharedUserVa");
+        throwRuntimeErrorMessage("Error: bad RtlpHypervisorSharedUserVa");
     ULONG size = 0;
     const ULONG SystemHypervisorSharedPageInformation = 0xc5;
     int ret = NtQuerySystemInformation(SystemHypervisorSharedPageInformation, (void*)&RtlpHypervisorSharedUserVa,
         sizeof(RtlpHypervisorSharedUserVa), &size);
     if (ret < 0 || size != sizeof(RtlpHypervisorSharedUserVa) || !RtlpHypervisorSharedUserVa)
-        throw_runtime_error("Error: bad RtlpHypervisorSharedUserVa ret");
+        throwRuntimeErrorMessage("Error: bad RtlpHypervisorSharedUserVa ret");
     uint32_t RtlpHypervisorSharedUserVa_notZero = *(uint32_t*)RtlpHypervisorSharedUserVa;
     if (!RtlpHypervisorSharedUserVa_notZero)
-        throw_runtime_error("Error: bad RtlpHypervisorSharedUserVa[0]");
+        throwRuntimeErrorMessage("Error: bad RtlpHypervisorSharedUserVa[0]");
 
     RtlpHypervisorSharedUserVa_tscScale = RtlpHypervisorSharedUserVa + 1;
     RtlpHypervisorSharedUserVa_tscBias = reinterpret_cast<volatile int64_t*>(RtlpHypervisorSharedUserVa + 2);
@@ -165,9 +165,9 @@ static void initTscWin10()
     LARGE_INTEGER qpf;
     QueryPerformanceFrequency(&qpf);
     if (qpf.QuadPart != FREQ_10MHz)
-        throw_runtime_error("Error: bad qpf");
+        throwRuntimeErrorMessage("Error: bad qpf");
     if (*RtlpHypervisorSharedUserVa_tscBias != 0 || *SharedUserData_qpcShift != 0)
-        throw_runtime_error("Error: bad RtlpHypervisorSharedUserVa scale");
+        throwRuntimeErrorMessage("Error: bad RtlpHypervisorSharedUserVa scale");
 }
 
 static unsigned long long qpf()
@@ -176,10 +176,10 @@ static unsigned long long qpf()
     if (tscScale)
         return static_cast<unsigned long long>((uint128_t(FREQ_10MHz) << 64) / tscScale);
     if (::debug_getQpcFreq() != FREQ_1GHz)
-        throw_runtime_error("Error: bad time clock");
+        throwRuntimeErrorMessage("Error: bad time clock");
     if (auto ret = supports_constant_tsc() ? tsc_frequency_from_cpuid() : 0)
         return ret;
-    throw_runtime_error("Error: tsc freq is 0");
+    throwRuntimeErrorMessage("Error: tsc freq is 0");
 }
 
 static unsigned long long qpc()
