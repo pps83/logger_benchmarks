@@ -1778,7 +1778,7 @@ TEST_F(LogTest, CrtReportLeavesTheLoggerRunning)
 }
 #endif
 
-// The thread writes a line too big for its queue itself, so the equal lines around it are no repeats of each other
+// A line too big for its queue goes on the heap, so the equal lines around it are no repeats of each other
 TEST_F(LogTest, LineTooBigForTheQueueEndsARunOfRepeats)
 {
     const std::string big(20000, 'b');
@@ -1804,7 +1804,7 @@ static void holdFirstRead(LogTransition transition)
         std::this_thread::yield();
 }
 
-// Before the logger thread reads, the thread writes its queued lines ahead of the big line and keeps its name after
+// Before the logger thread reads, the big line on the heap keeps its place between the queued lines and the name
 TEST_F(LogTest, LineTooBigForTheQueueBeforeTheLoggerReads)
 {
     const std::string big(20000, 'b');
@@ -2104,7 +2104,7 @@ TEST_F(LogTest, AMessageEndingItsLineGetsNoEmptyLineAfterIt)
     EXPECT_EQ(count(text, "ends its line\n\n"), 0u);
 }
 
-// Fills the 2, 4 and 8 KiB blocks of the queue, so the next record makes the 16 KiB block, which has room for 12 KiB
+// Fills the 2, 4 and 8 KiB blocks of the queue, then logs a record over half the largest queue and one under it
 static void logLargeRecordsAfterTheQueueGrew()
 {
     for (int i = 0; i < 450; ++i)
@@ -2144,6 +2144,113 @@ TEST_F(LogTest, AQueueFullBeforeTheLoggerReadsIsWrittenByItsThread)
     EXPECT_TRUE(linesInOrder(text, {"filling line 0", "filling line 500", "filling line 999"}));
 }
 
+static void fillTheQueueWithTextBeforeTheLoggerReads()
+{
+    const std::string text(100, 't');
+    for (int i = 0; i < 300; ++i)
+        LOG("text line %d %s", i, text);
+    gHoldLoggerStart.store(false);
+    LOG();
+}
+
+// A text record that finds the queue full waits for room and is written there, once
+TEST_F(LogTest, TextLinesThatFindTheQueueFullAreWrittenOnce)
+{
+    EXPECT_EXIT(
+    {
+        static_cast<void>(freopen(kNullDevice, "w", stdout)); // keeps the thread's lines out of the test's console
+        setLogQueueCapacity(2 * 1024, 16 * 1024);
+        gHoldLoggerStart.store(true);
+        setLogTransitionHook(holdLoggerStart);
+        std::thread(fillTheQueueWithTextBeforeTheLoggerReads).join();
+        exit(0);
+    },
+    testing::ExitedWithCode(0), "");
+    const std::string text = logged();
+    const std::string line = std::string(100, 't') + "\n";
+    for (int i = 0; i < 300; ++i)
+        EXPECT_EQ(count(text, fmtStr("text line %d ", i) + line), 1u) << "line " << i;
+    EXPECT_TRUE(linesInOrder(text, {"text line 0 " + std::string(100, 't'), "text line 299 " + std::string(100, 't')}));
+}
+
+// Each thread's lines a different length, so that blocks end at different places in the ring of long records
+static std::string longLineText(int thread)
+{
+    return std::string(200 * 1024 + 1000 * static_cast<size_t>(thread), 'w');
+}
+
+static void logLongLines(int thread)
+{
+    const std::string text = longLineText(thread);
+    for (int i = 0; i < 40; ++i)
+        LOG("long %d %d %s", thread, i, text);
+}
+
+// Four times what the ring of long records holds, from several threads at once: each line is written once
+TEST_F(LogTest, LongLinesOfSeveralThreadsGoRoundTheirRing)
+{
+    EXPECT_EXIT(
+    {
+        static_cast<void>(freopen(kNullDevice, "w", stdout)); // keeps the threads' lines out of the test's console
+        std::vector<std::thread> threads;
+        for (int thread = 0; thread < 4; ++thread)
+            threads.emplace_back(logLongLines, thread);
+        for (std::thread& thread : threads)
+            thread.join();
+        exit(0);
+    },
+    testing::ExitedWithCode(0), "");
+    const std::string text = logged();
+    for (int thread = 0; thread < 4; ++thread)
+    {
+        for (int i = 0; i < 40; ++i)
+        {
+            const std::string line = fmtStr("long %d %d ", thread, i) + longLineText(thread) + "\n";
+            EXPECT_EQ(count(text, line), 1u) << thread << " " << i;
+        }
+    }
+}
+
+static const size_t kQuarterLineSize = 256 * 1024;
+static const size_t kLargeLineSize = 7 * 1024 * 1024;
+static std::atomic<int> gQuarterLinesLogged {0};
+
+static void logQuarterLines(int thread)
+{
+    const std::string text(kQuarterLineSize, 'q');
+    for (int i = 0; i < 200; ++i)
+    {
+        LOG("quarter %d %d %s", thread, i, text);
+        gQuarterLinesLogged.fetch_add(1);
+    }
+}
+
+// Other threads keep the ring of long records full: a record nearly as large as the ring still gets room in its turn
+TEST_F(LogTest, ALargeLongRecordIsNotPassedBySmallerOnes)
+{
+    EXPECT_EXIT(
+    {
+        static_cast<void>(freopen(kNullDevice, "w", stdout)); // keeps the threads' lines out of the test's console
+        std::vector<std::thread> threads;
+        for (int thread = 0; thread < 3; ++thread)
+            threads.emplace_back(logQuarterLines, thread);
+        while (gQuarterLinesLogged.load() < 60)
+            std::this_thread::yield();
+        LOG("large %s", std::string(kLargeLineSize, 'L'));
+        for (std::thread& thread : threads)
+            thread.join();
+        exit(0);
+    },
+    testing::ExitedWithCode(0), "");
+    const std::string text = logged();
+    const std::string large = "large " + std::string(kLargeLineSize, 'L');
+    for (int thread = 0; thread < 3; ++thread)
+    {
+        const std::string late = fmtStr("quarter %d 150 ", thread) + std::string(kQuarterLineSize, 'q');
+        EXPECT_TRUE(linesInOrder(text, {large, late})) << thread;
+    }
+}
+
 // Renames between the lines, so that one of them finds the queue full before the logger thread reads
 static void renameWhileFillingTheQueue()
 {
@@ -2174,8 +2281,8 @@ TEST_F(LogTest, ARenameThatFindsTheQueueFullBeforeTheLoggerReadsWritesTheQueuedL
     EXPECT_EQ(count(text, fmtStr(" %s renamed line 999\n", std::string(20, 'n').c_str())), 1u);
 }
 
-// Quill keeps the last record read, so one over half the largest queue would leave the next large one no room
-TEST_F(LogTest, RecordsOverHalfTheLargestQueueAreWrittenSynchronously)
+// A record over half the largest queue goes on the heap: in the queue it could leave the next large one no room
+TEST_F(LogTest, RecordsOverHalfTheLargestQueueGoOnTheHeap)
 {
     EXPECT_EXIT(
     {
@@ -3083,13 +3190,55 @@ TEST_F(LogLinesTest, LineBiggerThanTheQueue)
     EXPECT_EQ(lines[2], "after the huge line");
 }
 
-static const size_t kMovingSize = 1024 * 1024;
+static const size_t kLongSize = 100 * 1024;
+
+static void logLongLineThreeTimes()
+{
+    const std::string text(kLongSize, 'r');
+    for (int i = 0; i < 3; ++i)
+        LOG("{}", text);
+}
+
+// A record on the heap is not in the ring to count its repeats in
+TEST_F(LogLinesTest, LongLineRepeatedIsWrittenEachTime)
+{
+    EXPECT_TRUE(linesOf(logLongLineThreeTimes) == std::vector<std::string>(3, std::string(kLongSize, 'r')));
+}
+
+static const size_t kOverHeapLimitSize = 9 * 1024 * 1024;
+
+// More than the heap records' 8 MiB at once, so a LOG waits for the logger thread to free some; then one over it alone
+static void logPastTheHeapLimit()
+{
+    for (int i = 0; i < 4; ++i)
+    {
+        LOG("small %d", i);
+        LOG("{} {}", i, std::string(kHugeSize, 'h'));
+    }
+    LOG("{}", std::string(kOverHeapLimitSize, 'o'));
+    LOG("last");
+}
+
+TEST_F(LogLinesTest, LinesPastTheHeapLimitAreAllWritten)
+{
+    const std::vector<std::string> lines = linesOf(logPastTheHeapLimit);
+    ASSERT_EQ(lines.size(), 10u);
+    for (size_t i = 0; i < 4; ++i)
+    {
+        EXPECT_EQ(lines[2 * i], fmtStr("small %zu", i));
+        EXPECT_TRUE(lines[2 * i + 1] == fmtStr("%zu ", i) + std::string(kHugeSize, 'h')) << "line " << i;
+    }
+    EXPECT_TRUE(lines[8] == std::string(kOverHeapLimitSize, 'o'));
+    EXPECT_EQ(lines[9], "last");
+}
+
+static const size_t kMovingSize = 512 * 1024;
 
 static void repeatBeforeQueueMoves()
 {
     for (int i = 0; i < 3; ++i)
         LOG("line before the move");
-    LOG("{}", std::string(kMovingSize, 'm')); // bigger than the queue's first buffer, so Quill moves it to a new one
+    LLOG("%s", std::string(kMovingSize, 'm')); // an LLOG record bigger than the queue's first buffer moves it
 }
 
 TEST_F(LogLinesTest, CountNamesItsLineAfterTheQueueMoves)

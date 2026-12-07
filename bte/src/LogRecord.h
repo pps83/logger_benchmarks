@@ -974,6 +974,8 @@ FORCEINLINE void publish(Writer& writer, size_t size)
 
 FIRST_LOG_CODE unsigned char* reserve(size_t size); // asks Quill for room; null: the record is written synchronously
 void writeSync(const unsigned char* record);
+FIRST_LOG_CODE unsigned char* reserveRecord(size_t size); // room in the ring, waited for; null: written synchronously
+FIRST_LOG_CODE void placeBuilt(unsigned char* at, size_t size); // a record written in the room reserveRecord gave
 void submitText(std::string_view text);
 void flushLog();
 
@@ -1009,12 +1011,29 @@ constexpr size_t kFastRecordMax = kStackRecordMax;
 template <typename... F>
 constexpr bool fastRecord = !hasText<F...> && (kRecordHeader + ... + sizeof(F)) <= kFastRecordMax;
 
+// A text record from this size is built outside its thread's ring, which gets only its address and size
+#ifndef LOG_LONG_RECORD_MIN
+#define LOG_LONG_RECORD_MIN (64 * 1024)
+#endif
+constexpr size_t kLongRecordMin = LOG_LONG_RECORD_MIN;
+// At most half the largest queue, as a larger record may never find room there; tests lower it with the queue
+inline constinit size_t gLongRecordMin = kLongRecordMin;
+
+// Room for a long record in the ring of long records, waited for, or on the heap when larger than that ring
+unsigned char* allocateLongRecord(size_t size);
+// Formats the long record whose address and size the queued record holds, and gives its room back
+const unsigned char* formatLongRecord(const unsigned char* bytes, std::string& out);
+inline constexpr Site kLongSite {&formatLongRecord};
+
+template <typename... F>
+NOINLINE void queueLongRecord(uint64_t tag, size_t size, F... fields);
+
 // A record of numbers written at next or, with next null, in tSlowRecord, that ended past safeEnd
 FIRST_LOG_CODE void afterFastWrite(unsigned char* at, size_t size);
 // After a record that ended past safeEnd went into the ring: next and safeEnd again, or null
 void refreshFastRoom();
 
-// A longer text record that found no room in the ring
+// A record longer than tSlowRecord that missed the ring: one of numbers, or one of text that no ring takes
 template <bool Llog, typename... F>
 NOINLINE void submitHeapRecord(uint64_t tag, size_t size, F... fields)
 {
@@ -1072,6 +1091,14 @@ FORCEINLINE void recordFields(const Site& site, F... fields)
     else
     {
         const size_t size = (kRecordHeader + ... + fieldSize(fields));
+        if constexpr (!Llog && hasText<F...>)
+        {
+            if (size >= gLongRecordMin) [[unlikely]]
+            {
+                queueLongRecord(tag, size, fields...);
+                return;
+            }
+        }
         // All ones when the record does not go into the ring; LLOG's never does, and reads nothing of the writer
         uintptr_t missed = ~uintptr_t {0};
         unsigned char* next = nullptr;
@@ -1085,6 +1112,19 @@ FORCEINLINE void recordFields(const Site& site, F... fields)
             missed = uintptr_t {0} - static_cast<uintptr_t>(next == nullptr || end > safeEnd + kFastRecordMax);
         }
         const bool inRing = missed == 0;
+        if constexpr (!Llog && hasText<F...>)
+        {
+            // Its thread waits for room anyway, so the record is written once, where it stays
+            if (!inRing)
+            {
+                if (unsigned char* room = reserveRecord(size))
+                {
+                    writeRecord(room, timestamp(), tag, fields...);
+                    placeBuilt(room, size);
+                    return;
+                }
+            }
+        }
         // A record of numbers only has its size known here, and FmtArgs can pass on more numbers than tSlowRecord holds
         if constexpr (hasText<F...> || (kRecordHeader + ... + sizeof(F)) > kStackRecordMax)
         {
@@ -1118,6 +1158,19 @@ FORCEINLINE void recordFields(const Site& site, F... fields)
         else
             refreshFastRoom();
     }
+}
+
+template <typename... F>
+NOINLINE void queueLongRecord(uint64_t tag, size_t size, F... fields)
+{
+    // Dropped, so not built: at exit the CRT's heap can be gone before a detached thread's last LOG
+    if (syncLinesDropped())
+        return;
+    unsigned char* record = allocateLongRecord(size);
+    writeRecord(record, 0, tag, fields...);
+    recordFields<false>(kLongSite, reinterpret_cast<uintptr_t>(record), size);
+    // Once given back, the address can come again in the thread's next long record, which must not count as a repeat
+    tWriter->last.store(kNoRecord, std::memory_order_relaxed);
 }
 
 // The one call a record with text costs its call site: the lengths, the repeat check and the copies happen in here

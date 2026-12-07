@@ -10,17 +10,23 @@
 #include "quill/sinks/Sink.h"
 #include <stdio.h>
 #include <string.h>
+#include <algorithm>
 #include <atomic>
+#include <bit>
 #include <charconv>
 #include <chrono>
 #include <exception>
 #include <memory>
+#include <mutex>
+#include <new>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <sys/mman.h>
 #endif
 
 
@@ -37,7 +43,7 @@ static constinit size_t gQueueCapacity = QueueOptions::initial_queue_capacity;
 static constinit size_t gQueueMaxCapacity = QueueOptions::unbounded_queue_max_capacity;
 
 using Frontend = quill::FrontendImpl<QueueOptions>;
-using Producer = quill::detail::QueueProducer<size_t>;
+using Queue = quill::detail::UnboundedSPSCQueue;
 
 static constexpr bool quillRoundsAsRingSize()
 {
@@ -85,6 +91,63 @@ static void formatRepeatCount(std::string& out, uint64_t count, const unsigned c
     formatRecord(record, out);
     if (count > 1)
         out.insert(0, "repeated " + std::to_string(count) + " times: ");
+}
+
+// The ring that every thread's long records are built in, made at the first; its pages, kept, fault in only once
+#ifndef LOG_LONG_RECORD_RING
+#define LOG_LONG_RECORD_RING (8 * 1024 * 1024)
+#endif
+static constexpr size_t kLongRingSize = LOG_LONG_RECORD_RING;
+static_assert(std::has_single_bit(kLongRingSize), "the ring of long records takes a power of two bytes");
+
+// Starts each block of the ring: its record follows; a block at the ring's end that no record fits in has none
+struct LongBlock
+{
+    size_t size;               // the whole block's bytes
+    std::atomic<bool> written; // the logger thread wrote its line: the block's room can be taken again
+};
+static constexpr size_t kLongBlockHeader = 16;
+static_assert(sizeof(LongBlock) <= kLongBlockHeader);
+
+struct LongRing
+{
+    std::mutex lock;
+    std::atomic<unsigned char*> storage {nullptr}; // made under the lock, read without it by whoever gives room back
+    // Counted from the ring's start without wrapping: the oldest block not given back, and where the next one starts
+    size_t read = 0;
+    size_t write = 0;
+    // The tickets of the LOGs waiting for room: the next one given out, and the one whose turn it is
+    size_t nextTicket = 0;
+    size_t serving = 0;
+};
+static constinit LongRing gLongRing;
+
+// The long records larger than the ring, or made when its room could not be waited for, on the heap; in bytes
+static constinit std::atomic<size_t> gHeapRecordBytes {0};
+
+static bool inLongRing(const unsigned char* record)
+{
+    const auto at = reinterpret_cast<uintptr_t>(record);
+    const auto start = reinterpret_cast<uintptr_t>(gLongRing.storage.load(std::memory_order_acquire));
+    return start != 0 && at >= start && at < start + kLongRingSize;
+}
+
+const unsigned char* logdetail::formatLongRecord(const unsigned char* bytes, std::string& out)
+{
+    uintptr_t address;
+    size_t size;
+    memcpy(&address, bytes, sizeof(address));
+    memcpy(&size, bytes + sizeof(address), sizeof(size));
+    auto* record = reinterpret_cast<unsigned char*>(address);
+    formatRecord(record, out);
+    if (inLongRing(record))
+    {
+        reinterpret_cast<LongBlock*>(record - kLongBlockHeader)->written.store(true, std::memory_order_release);
+        return bytes + sizeof(address) + sizeof(size);
+    }
+    delete[] record;
+    gHeapRecordBytes.fetch_sub(size, std::memory_order_relaxed);
+    return bytes + sizeof(address) + sizeof(size);
 }
 
 // The name and end records of a thread's queue, as text records
@@ -317,9 +380,9 @@ struct ThreadExit
     }
 };
 
-static Producer& producerOf(quill::detail::ThreadContext* context)
+static Queue& queueOf(quill::detail::ThreadContext* context)
 {
-    return context->get_spsc_queue<QueueOptions::queue_type>().producer();
+    return context->get_spsc_queue<QueueOptions::queue_type>();
 }
 
 // The thread's last record ends where its next one starts (one as big as the ring wraps to 0)
@@ -330,9 +393,9 @@ static size_t recordSize(const logdetail::Writer& writer, const unsigned char* r
 }
 
 // Quill's producer state is used only between handOver and takeOver: for room in a new node, or for a pooled context
-static void handOver(Producer& producer)
+static void handOver(Queue& queue)
 {
-    producer.writer_pos = logdetail::tWriter->position;
+    queue.producer_writer().writer_pos = logdetail::tWriter->position;
 }
 
 // Under gQueuesLock, which the logger's end holds to clear safeEnd: next with room after it for the largest record of
@@ -353,17 +416,18 @@ static void setFastRoom(logdetail::Writer& writer)
     writer.safeEnd.store(roomEnd < wrap ? roomEnd : wrap, std::memory_order_relaxed);
 }
 
-static void takeOver(Producer& producer)
+static void takeOver(Queue& queue)
 {
     logdetail::Writer& writer = *logdetail::tWriter;
-    writer.storage = reinterpret_cast<unsigned char*>(producer.storage);
-    writer.mask = producer.mask;
+    writer.storage = reinterpret_cast<unsigned char*>(queue.producer_storage());
+    writer.mask = queue.producer_mask();
+    const quill::detail::BoundedSPSCQueue::Writer& producer = queue.producer_writer();
     writer.position = producer.writer_pos;
     // At most reserve's largest record: Quill keeps the last record read, so a larger one could leave the next no room
     const size_t room = producer.reader_pos_cache_plus_capacity - writer.position;
     writer.limit.store(writer.position + (room < gQueueMaxCapacity / 2 ? room : gQueueMaxCapacity / 2),
                        std::memory_order_relaxed);
-    writer.published = &producer.atomic_writer_pos;
+    writer.published = &queue.producer_atomic_writer_pos();
     setFastRoom(writer);
 }
 
@@ -378,9 +442,9 @@ FIRST_LOG_CODE static bool queueThreadRecord(const logdetail::Site& site, std::s
     else
     {
         auto& queue = quill::detail::FrontendThreadState::thread_context->get_spsc_queue<QueueOptions::queue_type>();
-        handOver(queue.producer());
+        handOver(queue);
         at = reinterpret_cast<unsigned char*>(queue.prepare_write(size));
-        takeOver(queue.producer());
+        takeOver(queue);
     }
     if (at == nullptr)
         return false;
@@ -508,7 +572,7 @@ static void endQueue()
     if (quill::detail::ThreadContext* context = quill::detail::FrontendThreadState::thread_context)
     {
         // Also before writeUnread: the context may be pooled for a new thread, which takes over Quill's producer state
-        handOver(producerOf(context));
+        handOver(queueOf(context));
         const bool readLater = gLoggerEnded.load(std::memory_order_relaxed) && !noLoggerThread();
         if (!readLater && !gLoggerReading.load(std::memory_order_relaxed))
             writeUnread(context);
@@ -578,7 +642,7 @@ FIRST_LOG_CODE static quill::detail::ThreadContext* attachThread()
     tThreadQueue = thread;
     logdetail::tWriter = &thread->writer;
     readThreadName(thread->threadName);
-    takeOver(producerOf(context));
+    takeOver(queueOf(context));
     // A new queue has room for it
     static_cast<void>(queueThreadRecord(kThreadNameSite, thread->threadName));
     return context;
@@ -898,16 +962,28 @@ static bool repeatsLast(const logdetail::Writer& writer, const unsigned char* la
            memcmp(last + kArgs, record + kArgs, size - kArgs) == 0;
 }
 
+// Room in the thread's queue; reserve gives a thread's first record its queue, and with it its own Writer
+FIRST_LOG_CODE static unsigned char* roomFor(size_t size)
+{
+    logdetail::Writer& writer = *logdetail::tWriter;
+    return logdetail::fits(writer, size) ? writer.storage + (writer.position & writer.mask) : logdetail::reserve(size);
+}
+
+FIRST_LOG_CODE void logdetail::placeBuilt(unsigned char* at, size_t size)
+{
+    Writer& writer = *tWriter;
+    writer.last.store(at, std::memory_order_relaxed);
+    publish(writer, size);
+    refreshFastRoom();
+}
+
 // Timed again as it is placed: Quill orders the queues' records by time, and making a queue takes up to 200 us
 FIRST_LOG_CODE static void placeRecord(unsigned char* at, const unsigned char* record, size_t size)
 {
-    logdetail::Writer& writer = *logdetail::tWriter;
     memcpy(at, record, size);
     const uint64_t time = logdetail::timestamp();
     memcpy(at, &time, sizeof(time));
-    writer.last.store(at, std::memory_order_relaxed);
-    logdetail::publish(writer, size);
-    logdetail::refreshFastRoom();
+    logdetail::placeBuilt(at, size);
 }
 
 // LLOG's record, built on its caller's stack, goes into the thread's queue as LOG's record would
@@ -928,14 +1004,12 @@ static void queueLlogRecord(const unsigned char* record, size_t size)
         logdetail::addRepeat(last, logdetail::timestamp());
         return;
     }
-    unsigned char* at = logdetail::fits(current, size) ? current.storage + (current.position & current.mask)
-                                                        : logdetail::reserve(size);
+    unsigned char* at = roomFor(size);
     if (at == nullptr)
     {
         logdetail::writeSync(record);
         return;
     }
-    // reserve gives a thread's first record its queue, and with it its own Writer
     placeRecord(at, record, size);
 }
 
@@ -1160,10 +1234,10 @@ FIRST_LOG_CODE static std::byte* prepareWrite(size_t size)
     if (firstRecord)
         context = attachThread();
     auto& queue = context->get_spsc_queue<QueueOptions::queue_type>();
-    handOver(queue.producer());
+    handOver(queue);
     const size_t capacity = queue.producer_capacity();
     std::byte* at = queue.prepare_write(size);
-    takeOver(queue.producer());
+    takeOver(queue);
     // The logger thread may sleep: a thread's new queue, a queue that grew and one that has no room wake it
     const bool behind = firstRecord || at == nullptr || queue.producer_capacity() != capacity;
     if (behind && gLoggerReading.load(std::memory_order_relaxed))
@@ -1176,6 +1250,7 @@ void setLogQueueCapacity(size_t initial, size_t max)
 {
     gQueueCapacity = initial;
     gQueueMaxCapacity = max;
+    logdetail::gLongRecordMin = std::min(logdetail::kLongRecordMin, max / 2);
 }
 
 // False when no logger thread reads the queues: the caller then writes its own thread's queued lines
@@ -1247,14 +1322,127 @@ FIRST_LOG_CODE void logdetail::submitRecord(const unsigned char* record, size_t 
         memcpy(copy, record, size);
         record = copy;
     }
-    unsigned char* at = fits(*tWriter, size) ? tWriter->storage + (tWriter->position & tWriter->mask) : reserve(size);
+    unsigned char* at = roomFor(size);
     if (at == nullptr)
     {
         writeSync(record);
         return;
     }
-    // reserve gives a thread's first record its queue, and with it its own Writer
     placeRecord(at, record, size);
+}
+
+FIRST_LOG_CODE unsigned char* logdetail::reserveRecord(size_t size)
+{
+    countLogCppCall();
+    return roomFor(size);
+}
+
+// Pages of the system's, not the heap's: the ring is kept until the process exits, which a heap check reports as a leak
+static unsigned char* mapPages(size_t size)
+{
+#ifdef _WIN32
+    void* pages = VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (pages == nullptr)
+        throw std::bad_alloc();
+#else
+    void* pages = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (pages == MAP_FAILED)
+        throw std::bad_alloc();
+#endif
+    return static_cast<unsigned char*>(pages);
+}
+
+static LongBlock* longBlockAt(size_t position)
+{
+    unsigned char* storage = gLongRing.storage.load(std::memory_order_relaxed);
+    return reinterpret_cast<LongBlock*>(storage + (position & (kLongRingSize - 1)));
+}
+
+// Under the ring's lock: `need` bytes once the blocks given back in a row from the oldest are taken off, or null
+static unsigned char* takeLongBlock(size_t need)
+{
+    if (gLongRing.storage.load(std::memory_order_relaxed) == nullptr)
+        gLongRing.storage.store(mapPages(kLongRingSize), std::memory_order_release);
+    while (gLongRing.read != gLongRing.write && longBlockAt(gLongRing.read)->written.load(std::memory_order_acquire))
+        gLongRing.read += longBlockAt(gLongRing.read)->size;
+    // An empty ring takes its next block at its start, so that a block as large as the ring fits
+    if (gLongRing.read == gLongRing.write)
+        gLongRing.read = gLongRing.write = (gLongRing.write + kLongRingSize - 1) & ~(kLongRingSize - 1);
+    // A block does not wrap: the room left before the ring's end becomes a block given back at once
+    const size_t toEnd = kLongRingSize - (gLongRing.write & (kLongRingSize - 1));
+    const size_t skip = need > toEnd ? toEnd : 0;
+    if (gLongRing.write + skip + need - gLongRing.read > kLongRingSize)
+        return nullptr;
+    if (skip != 0)
+    {
+        new (longBlockAt(gLongRing.write)) LongBlock {skip, true};
+        gLongRing.write += skip;
+    }
+    auto* block = new (longBlockAt(gLongRing.write)) LongBlock {need, false};
+    gLongRing.write += need;
+    return reinterpret_cast<unsigned char*>(block) + kLongBlockHeader;
+}
+
+// Only the logger thread gives long records' room back while it reads, so only then is room waited for
+static bool mayWaitForLongRoom()
+{
+    return !tLoggerThread && gLoggerReading.load(std::memory_order_acquire);
+}
+
+// A block in the ring, or null for a record that cannot wait; waiting LOGs take room in turn: none passes a large one
+static unsigned char* takeLongRoom(size_t need)
+{
+    std::unique_lock lock(gLongRing.lock);
+    if (gLongRing.serving == gLongRing.nextTicket)
+    {
+        if (unsigned char* record = takeLongBlock(need))
+            return record;
+    }
+    if (!mayWaitForLongRoom())
+        return nullptr;
+    const size_t ticket = gLongRing.nextTicket++;
+    while (true)
+    {
+        if (ticket == gLongRing.serving)
+        {
+            // At the logger's end nothing gives room back any more: the record then goes on the heap
+            unsigned char* record = takeLongBlock(need);
+            if (record != nullptr || !mayWaitForLongRoom())
+            {
+                ++gLongRing.serving;
+                return record;
+            }
+        }
+        lock.unlock();
+        std::this_thread::yield();
+        lock.lock();
+    }
+}
+
+unsigned char* logdetail::allocateLongRecord(size_t size)
+{
+    countLogCppCall();
+    const size_t need = (kLongBlockHeader + size + kLongBlockHeader - 1) & ~(kLongBlockHeader - 1);
+    if (need <= kLongRingSize)
+    {
+        if (unsigned char* record = takeLongRoom(need))
+            return record;
+    }
+    // On the heap: one larger than the ring once no other is left, and one whose room in the ring cannot be waited for
+    size_t used = gHeapRecordBytes.load(std::memory_order_relaxed);
+    while (true)
+    {
+        if (used == 0 || !mayWaitForLongRoom())
+        {
+            if (gHeapRecordBytes.compare_exchange_weak(used, used + size, std::memory_order_relaxed))
+                return new unsigned char[size];
+        }
+        else
+        {
+            std::this_thread::yield();
+            used = gHeapRecordBytes.load(std::memory_order_relaxed);
+        }
+    }
 }
 
 FIRST_LOG_CODE void logdetail::afterFastWrite(unsigned char* at, size_t size)
