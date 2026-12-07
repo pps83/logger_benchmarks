@@ -59,13 +59,18 @@ struct MapCopyOnlyKey
   int value;
 };
 
-/** Can be moved but not copied. Its codec decodes it as itself */
+/** Can be moved but not copied, as a value or a key. Its codec decodes it as itself */
 struct MapMoveOnlyValue
 {
   explicit MapMoveOnlyValue(int in_value) : value(in_value) {}
 
   MapMoveOnlyValue(MapMoveOnlyValue const&) = delete;
   MapMoveOnlyValue(MapMoveOnlyValue&&) = default;
+
+  friend bool operator<(MapMoveOnlyValue const& lhs, MapMoveOnlyValue const& rhs)
+  {
+    return lhs.value < rhs.value;
+  }
 
   int value;
 };
@@ -147,6 +152,19 @@ struct ImmutableHeaderValue
   std::string_view text;
 };
 
+using ImmutableHeaderMap = std::map<std::string_view, ImmutableHeaderValue const, HeaderNameLess>;
+
+/** An application collection whose codec derives from the map codec before the value codec is declared */
+struct ImmutableHeaderCollection : ImmutableHeaderMap
+{
+  using ImmutableHeaderMap::ImmutableHeaderMap;
+};
+
+template <>
+struct quill::Codec<ImmutableHeaderCollection> : quill::Codec<ImmutableHeaderMap>
+{
+};
+
 template <>
 struct quill::Codec<ImmutableHeaderValue const> : quill::Codec<std::string_view>
 {
@@ -197,6 +215,13 @@ TEST_CASE("std_map_logging")
                                     std::forward_as_tuple(10));
     LOG_INFO(logger, "copy_key_move_value_map {}", copy_key_move_value_map);
 
+    std::map<MapMoveOnlyValue, MapCopyOnlyKey> move_key_copy_value_map;
+    move_key_copy_value_map.emplace(std::piecewise_construct, std::forward_as_tuple(4),
+                                    std::forward_as_tuple(40));
+    move_key_copy_value_map.emplace(std::piecewise_construct, std::forward_as_tuple(3),
+                                    std::forward_as_tuple(30));
+    LOG_INFO(logger, "move_key_copy_value_map {}", move_key_copy_value_map);
+
     std::map<int, int, std::greater<int>> greater_map = {{1, 1}, {2, 2}, {3, 3}};
     LOG_INFO(logger, "greater_map {}", greater_map);
 
@@ -243,12 +268,18 @@ TEST_CASE("std_map_logging")
     std::map<int, int const> const_value_map = {{1, 2}, {3, 4}};
     LOG_INFO(logger, "const_value_map {}", const_value_map);
 
+    std::map<int, std::string const> const_string_value_map = {{1, "one"}, {2, "two"}};
+    LOG_INFO(logger, "const_string_value_map {}", const_string_value_map);
+
     RequestHeaders const request_headers{{"Authorization", "secret-token"}};
     LOG_INFO(logger, "request_headers {}", request_headers);
 
-    std::map<std::string_view, ImmutableHeaderValue const, HeaderNameLess> const immutable_headers{
-      {"Authorization", ImmutableHeaderValue{"const-secret-token"}}};
+    ImmutableHeaderMap const immutable_headers{{"Authorization", ImmutableHeaderValue{"const-secret-token"}}};
     LOG_INFO(logger, "immutable_headers {}", immutable_headers);
+
+    ImmutableHeaderCollection const immutable_header_collection{
+      {"Authorization", ImmutableHeaderValue{"collection-secret-token"}}};
+    LOG_INFO(logger, "immutable_header_collection {}", immutable_header_collection);
   }
 
   logger->flush_log();
@@ -265,6 +296,9 @@ TEST_CASE("std_map_logging")
 
   REQUIRE(quill::testing::file_contains(
     file_contents, std::string{"LOG_INFO      " + logger_name + "       copy_key_move_value_map {1: 10, 2: 20}"}));
+
+  REQUIRE(quill::testing::file_contains(
+    file_contents, std::string{"LOG_INFO      " + logger_name + "       move_key_copy_value_map {3: 30, 4: 40}"}));
 
   REQUIRE(quill::testing::file_contains(
     file_contents, std::string{"LOG_INFO      " + logger_name + "       greater_map {3: 3, 2: 2, 1: 1}"}));
@@ -303,10 +337,15 @@ TEST_CASE("std_map_logging")
   REQUIRE(quill::testing::file_contains(
     file_contents, std::string{"LOG_INFO      " + logger_name + "       const_value_map {1: 2, 3: 4}"}));
 
+  REQUIRE(quill::testing::file_contains(
+    file_contents, std::string{"LOG_INFO      " + logger_name + "       const_string_value_map {1: \"one\", 2: \"two\"}"}));
+
   // The backend formats the map with the application's formatter, which writes no header value
   REQUIRE(quill::testing::file_contains(
     file_contents, std::string{"LOG_INFO      " + logger_name + "       request_headers [redacted headers]"}));
   REQUIRE(quill::testing::file_contains(file_contents, "immutable_headers [redacted headers]"));
+  REQUIRE(
+    quill::testing::file_contains(file_contents, "immutable_header_collection [redacted headers]"));
 
   for (std::string const& line : file_contents)
   {

@@ -73,9 +73,10 @@ private:
   static constexpr size_t max_by_value_size = sizeof(uintptr_t) * 2u;
 #endif
 
+  // An array is passed by reference. One of unknown bound, such as char[], has no size
   static constexpr bool by_value = std::is_trivially_copyable_v<arg_t> &&
     std::is_trivially_copy_constructible_v<arg_t> && !std::is_array_v<arg_t> &&
-    (sizeof(arg_t) <= max_by_value_size);
+    (sizeof(std::conditional_t<std::is_array_v<arg_t>, char, arg_t>) <= max_by_value_size);
 
 public:
   using type = std::conditional_t<by_value, arg_t, Arg&&>;
@@ -608,7 +609,7 @@ public:
         // Also rounds the record up to its alignment
         queue.finish_and_commit_write(total_size);
 
-        _flush_after_log_statement_if_needed(macro_metadata);
+        _flush_after_log_statement_if_needed();
         return true;
       }
     }
@@ -956,6 +957,7 @@ private:
   template <typename... Args>
   bool _enqueue_control_event(MacroMetadata const* macro_metadata, Args&&... args)
   {
+    uint32_t attempt{0};
     while (!this->log_statement(macro_metadata, static_cast<Args&&>(args)...))
     {
       if (QUILL_UNLIKELY(detail::LoggerBase::is_current_thread_backend_thread()))
@@ -975,7 +977,8 @@ private:
         return false;
       }
 
-      detail::sleep_for_ns(100);
+      // The backend can be slow to make room, e.g. while a sink waits for its file or console
+      detail::backoff_wait(attempt, 100);
     }
 
     return true;

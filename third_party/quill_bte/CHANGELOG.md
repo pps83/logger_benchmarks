@@ -169,8 +169,14 @@
 
 ### Bug Fixes
 
-- Maps with const arithmetic or enum values, such as `std::map<int, int const>` or the equivalent
-  unordered map, now compile when passed to a log statement.
+- Maps with const values, such as `std::map<int, int const>`, `std::map<int, std::string const>` or
+  the equivalent unordered maps, now compile when passed to a log statement.
+- Maps whose key `Codec` decodes to a type that can be moved but not copied now compile when passed
+  to a log statement.
+- A `Codec` built on the `Codec` of a `std::variant`, `std::tuple`, `std::array` or C array, e.g. by
+  deriving from it, now compiles when the `Codec` of an element type is declared after it.
+- In C++20, sets and maps of `std::error_code` ordered with `std::greater`, such as
+  `std::set<std::error_code, std::greater<>>`, now compile when passed to a log statement.
 - If decoding a record throws, for example in a custom `Codec` or when an allocation fails, the
   backend reports it through `BackendOptions::error_notifier` and skips that record, instead of
   decoding it again on every poll, which stopped that thread's logging when the failure repeated.
@@ -178,6 +184,9 @@
   retries during writes, so a busy backend resumes logging once the file can be opened.
 - A `RotatingFileSink` recovering from an unlinked file remains attached to the original target
   when its configured symlink is retargeted.
+- A `FileSink` or `RotatingFileSink` whose file is removed after its configured symlink was
+  retargeted reports through `BackendOptions::error_notifier` that it cannot open the file again.
+  Before, its records were lost without an error.
 - `FileSinkConfig::set_minimum_fsync_interval()` with a very large interval, such as
   `std::chrono::milliseconds::max()`, no longer syncs on every periodic flush.
 - `JsonFileSink` and `JsonConsoleSink` no longer cut the `message` field at an embedded NUL byte
@@ -195,6 +204,9 @@
 - `Logger::set_mdc()`, `erase_mdc()`, `clear_mdc()`, `init_backtrace()` and `flush_backtrace()`
   return when a dropping queue is full and no backend runs, e.g. before `Backend::start()` or after
   `Backend::stop()`, and drop the event. Before, they never returned.
+- On Windows, the same calls waiting for room in a full dropping queue, and
+  `Frontend::create_or_get_sink()` waiting while another thread creates that sink, sleep between
+  checks as `Logger::flush_log()` does. Before, the waiting thread kept a CPU core busy.
 - `LOG_DYNAMIC`, `LOG_RUNTIME_METADATA` and `quill::log()` no longer write a statement with
   `LogLevel::None`, which was written at any logger level, also by a logger set to `LogLevel::None`.
 - On Windows, with Quill in a DLL whose backend thread was terminated before `Backend::stop()`, a
@@ -232,6 +244,8 @@
 - On Windows, what `FileEventNotifier::before_close` writes to a `FileSink` in append mode follows
   the existing file when the sink has no `after_open` callback. Before, when no record was written
   to the file, it overwrote the start of the file.
+- On Windows, a `FileSink` writing to a named pipe, e.g. `\\.\pipe\app_logs`, keeps writing after
+  its first flush. Before, it closed the pipe there and dropped every later record.
 - `Frontend::get_sink()` and `Frontend::create_or_get_sink()` keep finding a live `FileSink` of a file
   when a second sink opens the same file through a date suffix, e.g. `app.log` with
   `FilenameAppendOption::StartDate` while a sink of `app_20261202.log` exists. Before, once either
@@ -287,6 +301,8 @@
   terminated by `SIGALRM`, when `SignalHandlerOptions::timeout_seconds` is not 0.
 - The C++20 module of `QUILL_BUILD_MODULE` with `QUILL_IMPORT_STD` no longer includes `<ctime>` in the
   module purview on Linux and macOS.
+- Building the `quill::quill_module` CMake target with MSVC in C++20 no longer prints
+  `warning STL4038` for `<expected>`, which only C++23 provides.
 - `Backend::start()` with `SignalHandlerOptions` blocks the signals of the calling thread with
   `pthread_sigmask()` while it starts the backend thread. Before, it used `sigprocmask()`, whose effect
   in a process with several threads POSIX leaves unspecified.
@@ -298,6 +314,8 @@
   created with when the file id of the requested path cannot be queried, e.g. after the directory of an
   extended-length path was renamed. Before, the lookup reported that the sink does not exist, or failed
   with the error of the query.
+- On Windows, `Frontend::create_or_get_sink<FileSink>()` accepts a device path such as `\\.\NUL`.
+  Before, it threw `Cannot inspect file sink directory`.
 - `JsonFileSink`, `JsonConsoleSink` and `RotatingJsonFileSink` records stay valid JSON when a key, value or
   format string has bytes that are not valid UTF-8, e.g. Latin-1 text: each such byte is replaced
   with U+FFFD. Valid UTF-8 is written as before.
@@ -314,6 +332,9 @@
 - The `quill_dep` dependency and the `quill.pc` file of the Meson build link `libatomic` on targets whose
   programs need it for `std::atomic<uint64_t>`, e.g. ARMv5, as the CMake build does. Bazel builds for such a
   target set `--@quill//:link_libatomic`.
+- A `char` array of unknown bound, such as a flexible array member like `inotify_event::name` or an
+  `extern char const version[];` from a C header, is logged as a C string. Before, it was logged as an
+  empty string, e.g. by `LOG_DYNAMIC`, or the statement failed to compile, e.g. with `LOG_INFO`.
 
 ## v14.0.0
 

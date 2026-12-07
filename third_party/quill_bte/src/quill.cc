@@ -65,7 +65,9 @@ module;
   #include <variant>
   #include <vector>
 
-  #if QUILL_HAS_INCLUDE(<expected>)
+  // C++23 only, as in bundled/fmt/std.h: MSVC's <expected> warns STL4038 in C++20
+  #if QUILL_HAS_INCLUDE(<expected>) &&                                                             \
+    ((__cplusplus > 202002L) || (defined(_MSVC_LANG) && (_MSVC_LANG > 202002L)))
     #include <expected>
   #endif
 #else
@@ -151,6 +153,14 @@ module;
   #include <sys/lwp.h>
 #elif defined(__OpenBSD__)
   #include <pthread_np.h>
+#elif defined(__CYGWIN__)
+  #if !defined(WIN32_LEAN_AND_MEAN)
+    #define WIN32_LEAN_AND_MEAN
+  #endif
+  #if !defined(NOMINMAX)
+    #define NOMINMAX
+  #endif
+  #include <windows.h>
 #endif
 
 export module quill;
