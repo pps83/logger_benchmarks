@@ -368,7 +368,9 @@ class Held
 public:
     FORCEINLINE explicit Held(PassOf<D>... args) : held(args...)
     {
-        std::apply([this](const auto&... value) { values = {static_cast<const void*>(&value)...}; }, held);
+        std::apply([this](const auto&... value) {
+            values = {static_cast<const void*>(&value)...};
+        }, held);
     }
 
     FORCEINLINE FmtArgs args(const char* format, Kind kind) const

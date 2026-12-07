@@ -1129,7 +1129,9 @@ public:
             std::this_thread::yield();
         globalState = std::make_unique<quill::GlobalState>(); // must exist before Quill starts
         quill::BackendOptions options;
-        options.backend_worker_on_start = [this](quill::BackendOptions& started) { startOnLoggerThread(started); };
+        options.backend_worker_on_start = [this](quill::BackendOptions& started) {
+            startOnLoggerThread(started);
+        };
         options.check_backend_singleton_instance = false; // no second copy of Quill is looked for
         options.check_printable_char = {};                // a line keeps its tabs and newlines
         options.raw_rdtsc_timestamps = true; // the sink converts a record's counter value with the tsc clock

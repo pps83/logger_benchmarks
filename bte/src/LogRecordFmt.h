@@ -15,7 +15,9 @@ const unsigned char* replayFmt(const unsigned char* bytes, std::string& out)
 {
     Reader reader(bytes);
     auto values = unpackAll<Kind::Fmt, S, L, D...>(reader, std::index_sequence_for<D...> {});
-    std::apply([&](auto&... value) { formatFmt(out, S.view(), std::make_format_args(value...)); }, values);
+    std::apply([&](auto&... value) {
+        formatFmt(out, S.view(), std::make_format_args(value...));
+    }, values);
     return reader.position();
 }
 

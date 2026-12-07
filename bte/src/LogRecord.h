@@ -734,7 +734,9 @@ const unsigned char* replayPrintf(const unsigned char* bytes, std::string& out)
 {
     Reader reader(bytes);
     auto values = unpackAll<Kind::Printf, S, L, D...>(reader, std::index_sequence_for<D...> {});
-    std::apply([&](auto... value) { formatPrintf(out, S.data, value...); }, values);
+    std::apply([&](auto... value) {
+        formatPrintf(out, S.data, value...);
+    }, values);
     return reader.position();
 }
 

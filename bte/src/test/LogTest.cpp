@@ -418,7 +418,9 @@ struct LogsFromNewThreadAtExit
 {
     ~LogsFromNewThreadAtExit()
     {
-        std::thread([] { LOG("new thread after the logger ended"); }).join();
+        std::thread([] {
+            LOG("new thread after the logger ended");
+        }).join();
         LOG("exiting thread after the logger ended");
     }
 };
@@ -1197,7 +1199,11 @@ TEST_F(LogTest, FirstLogsOfThreadsThenExit)
     {
         std::vector<std::thread> threads;
         for (int i = 0; i < 4; ++i)
-            threads.emplace_back([i] { LOG("first log of thread %d", i); });
+        {
+            threads.emplace_back([i] {
+                LOG("first log of thread %d", i);
+            });
+        }
         for (std::thread& thread : threads)
             thread.join();
         exit(0);
@@ -1698,7 +1704,9 @@ TEST_F(LogTest, FaultGoesOnToTheEarlierHandler)
     {
         installEarlierFaultHandler();
         LOG("line before the fault");
-        std::thread([] { *gNowhere = 1; }).join();
+        std::thread([] {
+            *gNowhere = 1;
+        }).join();
     },
     "earlier handler ran");
     EXPECT_EQ(count(logged(), "line before the fault"), 1u);
@@ -2913,7 +2921,10 @@ protected:
     static std::vector<std::string> linesOf(void (*body)())
     {
         uint32_t id = 0;
-        std::thread thread([&id, body] { id = currentThreadId(); body(); });
+        std::thread thread([&id, body] {
+            id = currentThreadId();
+            body();
+        });
         thread.join();
         LOG();
         std::vector<std::string> lines;
@@ -3427,7 +3438,10 @@ TEST_F(LogLinesTest, IdleCountFollowsALineThatWaitsToBeWritten)
     std::thread slow(logSlowLines);
     slow.join();
     uint32_t id = 0;
-    std::thread repeater([&id] { id = currentThreadId(); repeatThenWaitForTheCount(); });
+    std::thread repeater([&id] {
+        id = currentThreadId();
+        repeatThenWaitForTheCount();
+    });
     EXPECT_TRUE(waitForLoggerThreadRepeats("repeat behind slow lines", 2));
     gStep.store(2);
     repeater.join();
@@ -3741,11 +3755,16 @@ TEST(FmtArgs, RuntimeErrorMessage)
         ADD_FAILURE() << "expected std::runtime_error";
         return {};
     };
-    EXPECT_EQ(message([] { throw_runtime_error("order %04d: %s", 7, std::string_view("late!").substr(0, 4)); }),
-              "order 0007: late");
-    EXPECT_EQ(message([] { throw_runtime_error("order {:04}: {}", 7, Counter {5}); }), "order 0007: 5");
+    EXPECT_EQ(message([] {
+        throw_runtime_error("order %04d: %s", 7, std::string_view("late!").substr(0, 4));
+    }), "order 0007: late");
+    EXPECT_EQ(message([] {
+        throw_runtime_error("order {:04}: {}", 7, Counter {5});
+    }), "order 0007: 5");
     const char* runtimeFormat = "order %d";
-    EXPECT_EQ(message([&] { throw_runtime_error(runtimeFormat, 7); }), "order 7");
+    EXPECT_EQ(message([&] {
+        throw_runtime_error(runtimeFormat, 7);
+    }), "order 7");
 }
 
 static std::vector<std::string> gFmtSeen;
