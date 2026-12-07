@@ -7,6 +7,7 @@
 #include <atomic>
 #ifndef _WIN32
 #include <pthread.h>
+#include <sched.h>
 #include <unistd.h>
 #ifdef __APPLE__
 #include <sys/sysctl.h>
@@ -42,6 +43,15 @@ FIRST_LOG_CODE unsigned currentThreadId()
     return static_cast<unsigned>(id);
 #else
     return 0;
+#endif
+}
+
+void yieldThread()
+{
+#ifdef _WIN32
+    SwitchToThread();
+#else
+    sched_yield();
 #endif
 }
 

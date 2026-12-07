@@ -1,7 +1,8 @@
 #include "DestructionManager.h"
+#include "sysutil.h"
 #include <algorithm>
 #include <array>
-#include <mutex>
+#include <atomic>
 #include <vector>
 #include <assert.h>
 #include <stdlib.h>
@@ -17,32 +18,46 @@ struct DestructionManagerImpl
         int index;
         std::shared_ptr<void> ptr;
     };
-    std::mutex mx;
-    std::vector<Entry> entries;
+    // A spin lock: std::mutex links the C++ library's error tables into every program that logs
+    struct Lock
+    {
+        std::atomic_flag& busy;
+
+        explicit Lock(std::atomic_flag& flag) : busy(flag)
+        {
+            while (busy.test_and_set(std::memory_order_acquire))
+                yieldThread();
+        }
+        ~Lock()
+        {
+            busy.clear(std::memory_order_release);
+        }
+    };
+    std::atomic_flag busy;
+    std::vector<Entry> entries; // ascending by index, each index in the order of registration
     bool destroying = false;
 
     void add(int index, std::shared_ptr<void> ptr)
     {
         assert(ptr);
-        std::scoped_lock lock(mx);
+        Lock lock(busy);
         // A singleton that first appears in the teardown can be given no place in its order: a bug in the caller
         if (destroying)
             abort();
         if (entries.empty())
             entries.reserve(32);
-        entries.push_back({index, std::move(ptr)});
+        auto at = entries.end();
+        while (at != entries.begin() && (at - 1)->index > index)
+            --at;
+        entries.insert(at, {index, std::move(ptr)});
     }
 
     void destroyAll()
     {
         {
-            std::scoped_lock lock(mx);
+            Lock lock(busy);
             destroying = true;
         }
-        // Sort ascending: lower index = destroyed later; stable so equal-index entries preserve
-        // registration order here, and are then destroyed in reverse (LIFO) by the loops below.
-        std::stable_sort(entries.begin(), entries.end(),
-            [](const Entry& a, const Entry& b) { return a.index < b.index; });
         // Copy the first N entries (lowest indices, destroyed last) to stack_entries so they execute
         // after `entries` is freed. This ensures the dynamic allocation from DestructionManagerImpl::entries
         // is gone by the time the lowest-index objects (e.g. mem leak tracking at index 2) run.

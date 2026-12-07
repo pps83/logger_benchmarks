@@ -10,14 +10,12 @@
 #include <atomic>
 #include <charconv>
 #include <string_view>
-#include <thread>
 #if defined(_WIN32) || defined(__CYGWIN__)
 #include "GetProcAddr.h"
 #include <windows.h>
 #endif
 #ifdef _WIN32
 #include <share.h>
-#include <sys/stat.h>
 #else
 #include <fcntl.h>
 #include <sys/file.h>
@@ -152,7 +150,7 @@ static bool lockLog()
             else if (ticksToMs(now - waitingSince) >= 1000)
                 return false;
         }
-        std::this_thread::yield();
+        yieldThread();
     }
     tHoldsLogLock = true;
     return true;
@@ -244,7 +242,8 @@ static bool asideName(const char* name, const char* firstBytes, size_t length, t
     {
         tm local {};
         localtime_r(&written, &local);
-        strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &local);
+        snprintf(stamp, sizeof(stamp), "%04d%02d%02d-%02d%02d%02d", local.tm_year + 1900, local.tm_mon + 1, local.tm_mday,
+                 local.tm_hour, local.tm_min, local.tm_sec);
     }
     return nameBeside(name, stamp, out, size);
 }
@@ -270,9 +269,15 @@ static bool setFallbackFile(const char* name, long long epochMicro)
 // Before the open: a file another process holds refuses the rename, and rename never replaces an existing file
 static void moveAsideIfLarge(const char* name)
 {
-    struct _stat64 info {};
-    if (_stat64(name, &info) != 0 || info.st_size <= kLogFileMaxBytes)
+    WIN32_FILE_ATTRIBUTE_DATA info {};
+    if (!GetFileAttributesExA(name, GetFileExInfoStandard, &info))
         return;
+    if ((static_cast<long long>(info.nFileSizeHigh) << 32 | info.nFileSizeLow) <= kLogFileMaxBytes)
+        return;
+    const FILETIME at = info.ftLastWriteTime;
+    // FILETIME counts 100 ns steps from 1601
+    const time_t written = time_t((static_cast<long long>(at.dwHighDateTime) << 32 | at.dwLowDateTime) / 10000000 -
+                                  11644473600LL);
     char firstBytes[32];
     size_t length = 0;
     if (FILE* file = _fsopen(name, "rb", _SH_DENYNO))
@@ -281,7 +286,7 @@ static void moveAsideIfLarge(const char* name)
         fclose(file);
     }
     char aside[sizeof(gFallbackFile)];
-    if (asideName(name, firstBytes, length, info.st_mtime, aside, sizeof(aside)))
+    if (asideName(name, firstBytes, length, written, aside, sizeof(aside)))
         rename(name, aside);
 }
 #else

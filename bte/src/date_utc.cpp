@@ -1,65 +1,6 @@
-// Only the parts of backtest-engine's date.cpp that the logger uses (tools/sync_bte.py)
 #include "date.h"
 #include <assert.h>
 #include <time.h>
-
-static const int monthDaysCumulative[12] = {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
-
-static inline struct tm* gmtime_x_days(time_t t, struct tm* tm)
-{
-    time_t c;
-    if (t >> 15 == 0) [[likely]] // days for [1970-2059] range
-    {
-        unsigned t32 = (unsigned)t;
-        tm->tm_wday = (t32 + 4) % 7;  /* t32 >= 0 */
-        c = ((t32 << 2) + 102035) / 1461;
-    }
-    else
-    {
-        int f = (int)((t + 4) % 7);
-        tm->tm_wday = (f < 0) ? f + 7 : f; /* Fix negative remainder if (t + 4) was negative. Now 0 <= f <= 6. */
-        c = (t << 2) + 102032;
-        time_t ft = c / 146097;
-        if (c % 146097 < 0)  /* Fix negative remainder if c was negative. */
-            --ft;
-        --ft;
-        t += ft;
-        ft >>= 2;
-        t -= ft;
-        ft = (t << 2) + 102035;
-        c = ft / 1461;
-        if (ft % 1461 < 0)  /* Fix negative remainder if f was negative. */
-            --c;
-    }
-    unsigned yday = (unsigned)(t - 365 * c - (c >> 2) + 25568);  /* 0 <= yday <= 426. */
-    unsigned a = yday * 5 + 8;  /* Now: 8 <= a <= 2133. Now: 0 <= yday <= 425. */
-    tm->tm_mon = a / 153; /* Now: 2 <= tm->tm_mon <= 13. */
-    a %= 153;  /* Now: 0 <= a <= 152. No need to fix if a < 0, because a cannot be negative here. */
-    tm->tm_mday = 1 + a / 5;  /* Now: 1 <= tm->tm_mday <= 31. No need to fix if a < 0. */
-    if (tm->tm_mon >= 12)
-    {
-        tm->tm_mon -= 12; /* Now: 0 <= tm->tm_mon <= 1. */
-        ++c;
-        yday -= 366;
-    }
-    else
-    {
-        /* Check for leap year (in c). */
-        /* With sizeof(time_t) == 4, we have 1901 <= year <= 2038; of these
-         * years only 2000 is divisible by 100, and that's a leap year, so we
-         * optimize the check to `(c & 3) == 0' only.
-         */
-        if (!((c & 3) == 0 && (sizeof(time_t) <= 4 || c % 100 != 0 || (c + 300) % 400 == 0)))  /* These `== 0' comparisons work even if c < 0. */
-            --yday;
-    }
-    tm->tm_year = (int)c;  /* This assignment may overflow or underflow. Example: time_t is a huge int64_t, tm->tm_year is int32_t. */
-    assert(tm->tm_year == c);
-    /* Now: 0 <= tm->tm_mon <= 11. */
-    /* Now: 0 <= yday <= 365. */
-    tm->tm_yday = yday;
-    tm->tm_isdst = 0;
-    return tm;
-}
 
 struct tm* gmtime_x(const time_t* timep, struct tm* tm)
 {

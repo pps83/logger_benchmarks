@@ -67,6 +67,9 @@ tm* nytime2_r(const time_t* t, tm* tm); // Works on dates from 1918-03-31 (first
 // similar to mktime, except it assumes that nyt is in NY timezone
 time_t mktimeNy(struct tm* nyt);
 
+// The days of a year that is not a leap year before each month
+inline constexpr int monthDaysCumulative[12] = {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
+
 // similar to mktime, but assumes UTC instead of local timezone. mkgmtime is inverse of gmtime
 time_t mkgmtime(struct tm* tm);
 time_t timeutc(const struct tm* utc);

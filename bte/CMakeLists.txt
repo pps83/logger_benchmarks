@@ -12,7 +12,7 @@ find_package(Threads REQUIRED)
 function(bte_log_library NAME)
     add_library(${NAME} STATIC
         src/AsyncLog.cpp
-        src/date.cpp
+        src/date_utc.cpp
         src/DestructionManager.cpp
         src/SyncLog.cpp
         src/format.cpp
@@ -80,6 +80,21 @@ if (NOT CMAKE_BUILD_TYPE STREQUAL "Debug" AND NOT CMAKE_CXX_FLAGS MATCHES "sanit
     else()
         message(WARNING "No llvm-objdump: the LOG call sites go unchecked")
     endif()
+endif()
+
+# An optimized build fails when LLOG links what only LOG needs (src/test/LogSizeCheck.cmake)
+if (NOT CMAKE_BUILD_TYPE STREQUAL "Debug" AND NOT CMAKE_CXX_FLAGS MATCHES "sanitize")
+    add_executable(log_size_printf src/test/LogSizePrintf.cpp)
+    add_executable(log_size_llog src/test/LogSizeLlog.cpp)
+    add_executable(log_size_log src/test/LogSizeLog.cpp)
+    target_link_libraries(log_size_llog PRIVATE btelog)
+    target_link_libraries(log_size_log PRIVATE btelog)
+    add_dependencies(log_size_log log_size_printf log_size_llog)
+    add_dependencies(bte_log_tests log_size_log)
+    add_custom_command(TARGET log_size_log POST_BUILD
+        COMMAND ${CMAKE_COMMAND} "-DPRINTF=$<TARGET_FILE:log_size_printf>" "-DLLOG=$<TARGET_FILE:log_size_llog>"
+                "-DLOG=$<TARGET_FILE:log_size_log>" -P ${CMAKE_CURRENT_SOURCE_DIR}/src/test/LogSizeCheck.cmake
+        COMMENT "Checking that LLOG links far less than LOG")
 endif()
 
 add_executable(log_stress log_stress.cpp src/random.cpp)

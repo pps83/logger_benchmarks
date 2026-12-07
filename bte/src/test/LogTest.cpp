@@ -717,7 +717,7 @@ TEST_F(LogTest, ALineLoggedLaterIsStillOnTheWallClock)
 }
 
 // The prefix as printf and a date conversion of the line's own time write it
-static size_t writePlainPrefix(char* line, long long ms, uint32_t threadId, std::string_view threadName)
+size_t writePlainPrefix(char* line, long long ms, uint32_t threadId, std::string_view threadName)
 {
     char prefix[kLogPrefixSize + 16];
     formatDateTimeMs(prefix, ms);
@@ -2552,12 +2552,13 @@ static bool isDatedPidName(const std::filesystem::path& file, const std::filesys
     return {};
 }
 
-// A previous run's log past 100 MB, its first line from 2026-01-02 03:04:05
-static void writeLargeLog(const std::string& path)
+// A previous run's log past 100 MB, by default with its first line from 2026-01-02 03:04:05
+static void writeLargeLog(const std::string& path,
+                          const char* firstLine = "2026-01-02 03:04:05.678       1                      old run line\n")
 {
     FILE* file = fopen(path.c_str(), "wb");
     ASSERT_NE(file, nullptr);
-    fputs("2026-01-02 03:04:05.678       1                      old run line\n", file);
+    fputs(firstLine, file);
     fclose(file);
     std::filesystem::resize_file(path, 100 * 1024 * 1024 + 1);
 }
@@ -2732,6 +2733,36 @@ TEST_F(LogTest, LargeLogFileIsMovedAside)
     ASSERT_FALSE(aside.empty());
     EXPECT_EQ(aside.filename(), std::filesystem::path(logFile).stem().string() + "-20260102-030405.txt");
     EXPECT_GT(std::filesystem::file_size(aside), 100u * 1024 * 1024);
+    std::filesystem::remove(aside);
+}
+
+// One whose first line has no time is named after its last write, in local time
+TEST_F(LogTest, LargeLogFileWithoutATimeIsNamedAfterItsLastWrite)
+{
+    const time_t before = time(nullptr);
+    if (!logFile.empty())
+        writeLargeLog(logFile, "old run line\n");
+    const time_t after = time(nullptr);
+    EXPECT_EXIT(
+    {
+        LOG("new run line");
+        exit(0);
+    },
+    testing::ExitedWithCode(0), "");
+    EXPECT_EQ(count(logged(), "old run line"), 0u);
+    const std::filesystem::path aside = fallbackFileOf(logFile);
+    ASSERT_FALSE(aside.empty());
+    bool named = false;
+    for (time_t written = before; written <= after; ++written)
+    {
+        tm local {};
+        localtime_r(&written, &local);
+        char name[64];
+        snprintf(name, sizeof(name), "-%04d%02d%02d-%02d%02d%02d.txt", local.tm_year + 1900, local.tm_mon + 1,
+                 local.tm_mday, local.tm_hour, local.tm_min, local.tm_sec);
+        named = named || aside.filename() == std::filesystem::path(logFile).stem().string() + name;
+    }
+    EXPECT_TRUE(named) << aside.filename();
     std::filesystem::remove(aside);
 }
 
