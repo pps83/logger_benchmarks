@@ -1108,14 +1108,8 @@ public:
         {
             QueuesLock lock;
             // Every queue made meanwhile is closed, so its thread's next LOG writes its queued lines itself
-            for (ThreadQueue* thread = gThreadQueues; thread != nullptr; thread = thread->next)
-            {
-                thread->writer.limit.store(thread->writer.published->load(), std::memory_order_relaxed);
-                thread->writer.safeEnd.store(nullptr, std::memory_order_relaxed);
-                thread->writer.last.store(logdetail::kNoRecord, std::memory_order_release);
-            }
             gStartStage.store(StartStage::NoThread, std::memory_order_release);
-            gLoggerEnded.store(true, std::memory_order_release);
+            closeQueues();
         }
         logSync(timeTicks(), std::string("the async logger did not start: ") + error.what());
     }
