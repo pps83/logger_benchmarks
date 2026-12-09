@@ -120,6 +120,11 @@ as two separate jobs: first identify the upstream delta, then port the Quill-spe
   - Keep the buffer `append` fast path that uses `memcpy(ptr_ + size_, begin, count * sizeof(T))` when
     `std::is_same<T, U>::value`, with the element-wise copy fallback when the types differ.
   - In `chrono.h`, keep the `std::micro` suffix as `"us"` unless upstream already matches that behavior.
+  - In `base.h`, `get_container` and the constructor of its `accessor` are `FMTQUILL_CONSTEXPR20`, the upstream fix
+    for nvcc in C++17 (fmtlib/fmt#5049, after fmt 12.2.1). Drop this note once the target release includes it.
+  - Keep the nvcc (CUDA 12+) suppressions that nvcc prints for every `.cu` file including Quill: warning 128
+    around `compare` in `base.h`, and warning 2417 next to the GCC ones in `format.h`. The CUDA workflow fails on
+    any nvcc warning, so it shows whether the target release still needs them.
   - In `format.h`, retain only the warning suppressions still needed by supported compilers, such as GCC/Clang
     `-Wfloat-equal`, `-Wsign-conversion` (the BSD `FILE` buffer code in `format-inl.h`) and GCC
     `-Wstringop-overflow` false positives.
@@ -388,11 +393,11 @@ activity distorts latency and throughput results.
 ## Code Style
 
 - The repo is C++17 only.
-- Quill is cross-platform: Linux, macOS, Windows, Android and the BSDs, on 64-bit and 32-bit x86 and ARM, with GCC,
-  Clang, MSVC and Intel LLVM. Prefer standard, portable C++ over tricks that depend on the platform, the ABI or the
-  address layout, such as pointer tagging or borrowing unused bits of an address or a function pointer. When a
-  design seems to need one, carry the information explicitly instead, e.g. in a template parameter, a type, or a
-  field of the data that already holds it.
+- Quill is cross-platform: Linux, macOS, Windows, Android and the BSDs, on 64-bit x86 and ARM, with GCC, Clang, MSVC,
+  Intel LLVM and nvcc. Prefer standard, portable C++ over tricks that depend on the platform, the ABI or the address
+  layout, such as pointer tagging or borrowing unused bits of an address or a function pointer. When a design seems to
+  need one, carry the information explicitly instead, e.g. in a template parameter, a type, or a field of the data that
+  already holds it.
 - Format Quill's C++ sources under `include/quill/`, `test/`, `examples/`, `docs/snippets/`, `benchmarks/` and `fuzz/`
   with clang-format and the repository's `.clang-format`. Exclude vendored sources, including
   `include/quill/bundled/` and `test/bundled/`, and the generated codecs in `examples/sbe_binary_data/sample/`.

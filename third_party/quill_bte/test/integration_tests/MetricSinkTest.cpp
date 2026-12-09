@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -134,6 +135,11 @@ TEST_CASE("metric_sink")
     DYNAMIC_METRIC(logger, "metric_sink_test_identity", {{"a", "b:c"}, {"d", "e"}}, 7.0);
     DYNAMIC_METRIC(logger, "metric_sink_test_identity", {{"a:b", "c"}, {"d", "e"}}, 8.0);
     DYNAMIC_METRIC(logger, "metric_sink_test_identity", {{"a", std::string{"b\0c", 3}}, {"d", "e"}}, 9.0);
+
+#if !defined(QUILL_NO_EXCEPTIONS)
+    // Rejected before anything is queued
+    REQUIRE_THROWS_AS((void)logger->publish_dynamic_metric("", labels, 10.0), QuillError);
+#endif
   }
 
   MetricLogger* recovery_logger = MetricFrontend::create_or_get_logger(
@@ -145,6 +151,16 @@ TEST_CASE("metric_sink")
   {
     REQUIRE(recovery_logger->publish_metric(metric_metadata, static_cast<double>(i)));
   }
+
+  // A dynamic metric that is the first log call of its thread
+  bool first_call_published{false};
+  std::thread first_call_thread(
+    [logger, &first_call_published]()
+    {
+      first_call_published = logger->publish_dynamic_metric("metric_sink_test_first_call", {}, 11.0);
+    });
+  first_call_thread.join();
+  REQUIRE(first_call_published);
 
   Backend::start(backend_options);
   logger->flush_log();
@@ -164,7 +180,7 @@ TEST_CASE("metric_sink")
 #endif
 
   std::lock_guard<std::mutex> const lock{sink_ptr->mutex};
-  REQUIRE_EQ(sink_ptr->metrics.size(), 11 + recovery_samples);
+  REQUIRE_EQ(sink_ptr->metrics.size(), 12 + recovery_samples);
 
   REQUIRE_EQ(sink_ptr->metrics[0].metric_metadata, metric_metadata);
   REQUIRE_EQ(sink_ptr->metrics[0].metric_metadata->metric_key(), metric_key);
@@ -222,4 +238,9 @@ TEST_CASE("metric_sink")
     REQUIRE_EQ(sample.logger_name, "metric_sink_recovery_logger");
     REQUIRE_EQ(sample.value, doctest::Approx{static_cast<double>(i)});
   }
+
+  CapturedMetric const& first_call_sample = sink_ptr->metrics.back();
+  REQUIRE_EQ(first_call_sample.metric_metadata->metric_name(), "metric_sink_test_first_call");
+  REQUIRE_NE(first_call_sample.thread_id, sink_ptr->metrics[0].thread_id);
+  REQUIRE_EQ(first_call_sample.value, doctest::Approx{11.0});
 }

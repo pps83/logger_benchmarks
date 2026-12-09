@@ -66,6 +66,32 @@ TEST_CASE("validate_options_rejects_a_spin_wait_duration_outside_0_to_1ms")
 #endif
 }
 
+TEST_CASE("validate_options_rejects_negative_durations")
+{
+#if defined(QUILL_NO_EXCEPTIONS)
+  return;
+#else
+  quill::BackendOptions options;
+  options.sleep_duration = std::chrono::nanoseconds{-1};
+  REQUIRE_THROWS_AS(BackendWorker::validate_options(options), quill::QuillError);
+
+  options = quill::BackendOptions{};
+  options.log_timestamp_ordering_grace_period = std::chrono::microseconds{-1};
+  REQUIRE_THROWS_AS(BackendWorker::validate_options(options), quill::QuillError);
+
+  options = quill::BackendOptions{};
+  options.rdtsc_resync_interval = std::chrono::milliseconds{-1};
+  REQUIRE_THROWS_AS(BackendWorker::validate_options(options), quill::QuillError);
+
+  options = quill::BackendOptions{};
+  options.sink_min_flush_interval = std::chrono::milliseconds{-1};
+  REQUIRE_THROWS_AS(BackendWorker::validate_options(options), quill::QuillError);
+
+  options = quill::BackendOptions{};
+  REQUIRE_NOTHROW(BackendWorker::validate_options(options));
+#endif
+}
+
 #if !defined(QUILL_NO_EXCEPTIONS)
 static void no_compact_decoder(std::byte*&, quill::DynamicFormatArgStore&, quill::detail::ThreadContext&,
                                quill::MacroMetadata const*&)
