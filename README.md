@@ -7,16 +7,16 @@ All repo helper scripts live under `tools/`.
 ## bte
 
 bte is backtest-engine's `LOG` (`bte/` is a copy made by `tools/sync_bte.py`). It is built on a modified Quill
-(`third_party/quill_bte`, pps83/quill, based on upstream v14.0.0): it keeps Quill's backend thread and queues and
+(`third_party/quill_bte`, pps83/quill, based on upstream v14.1.0): it keeps Quill's backend thread and queues and
 replaces Quill's front end.
 - A LOG's code is generated inline at the call site and writes the record straight into the thread's queue. Numbers
   and string literals cost no call; a literal is stored as its address, with no copy and no length taken.
   backtest-engine's tests check the disassembly of the Release builds for that.
 - Text that is not a literal (a `std::string`) costs one call: the call site passes its pointer and size to one
-  shared function that copies it. Quill copies the text inline at the call site, so bte is usually a little slower
-  than Quill in the std::string table. This is on purpose: bte's call site is much smaller (the tables under "Code
-  size" below), and a very large text cannot be copied inline anyway, because the room for it must first be checked
-  and, when the queue is full, waited for.
+  shared function that copies it. Quill copies the text inline at the call site; the std::string table shows about
+  the same time for both. bte's way is on purpose: its call site is much smaller (the tables under "Code size"
+  below), and a very large text cannot be copied inline anyway, because the room for it must first be checked and,
+  when the queue is full, waited for.
 - The call site is optimized for size (the tables under "Code size" below).
 - bte counts a line equal to its thread's previous one instead of writing it again. No other logger here does that,
   so the benchmarks build bte without it (`DISABLE_LOG_REPEAT_CHECK`), except "bte, repeated line counted" in the
@@ -27,17 +27,19 @@ and a faster first log (queue memory from VirtualAlloc on Windows, its pages fau
 
 ## Results: Windows, MSVC
 
-Measured 2026-12-09 on a Windows 11 laptop (Intel i7-11390H, 4 cores, 8 logical processors), MSVC 14.52, Release, the
-static runtime (/MT). Quill is upstream and unmodified, master 83e0235 (`quill/`), with its default options, and again
+Measured 2026-12-10 on a Windows 11 laptop (Intel i7-11390H, 4 cores, 8 logical processors), MSVC 14.52, Release, the
+static runtime (/MT). Quill is upstream and unmodified, master f8d6097 (`quill/`), with its default options, and again
 with the options its author recommends for the fastest call site: the TSC clock as the frontend's `clock_type` and no
 immediate flush check. Boost.Log is Boost 1.93 built by b2 (`Boost_DIR`).
 
-The benchmarks log these lines. The first two are upstream's; the literal and the repeated line are not:
+The benchmarks log these lines. The first two and the last are upstream's; the literal and the repeated line are not:
 - int, int, double: `"Logging int: {}, int: {}, double: {}", i, j, d`
 - int, int, std::string: `"Logging int: {}, int: {}, string: {}", i, j, s`, where `s` is a 41 or 42 character
   `std::string`
 - int, int, literal: `"Logging int: {}, int: {}, literal: {}", i, j, "Lorem ipsum dolor sit amet, consectetur
   adipiscing elit"`
+- six arguments: `"req={} latency={:.3f}ms endpoint={} trace={} region={} status={}"` with a `uint64_t`, a `double`,
+  two `std::string`, a `std::string_view` and a `char const*` (upstream's `multi_str`)
 
 `i` and `j` change on every call, so no line equals the one before it, except in the repeated line.
 
@@ -53,27 +55,27 @@ each cell is the median of the 5 runs. Sorted by the 90th percentile, as upstrea
 
 | Logger | 50th | 75th | 90th | 95th | 99th | 99.9th |
 |---|---:|---:|---:|---:|---:|---:|
-| bte | 6.9 | 7.4 | 8.1 | 10.3 | 23.8 | 82.1 |
-| Quill, TSC clock type | 7.2 | 8.1 | 8.6 | 9.9 | 23.8 | 77.2 |
-| Quill | 7.3 | 8.0 | 8.8 | 10.9 | 25.8 | 50.5 |
-| fmtlog | 10.9 | 11.7 | 13.7 | 22.2 | 31.8 | 171.8 |
-| MS BinLog | 45.1 | 48.8 | 54.7 | 60.7 | 123.3 | 346.0 |
-| spdlog | 452.0 | 469.0 | 482.8 | 501.1 | 661.4 | 1291.1 |
-| Boost.Log | 2065.8 | 2258.5 | 2518.0 | 2670.6 | 3723.1 | 4667.4 |
-| g3log | 2053.8 | 2317.5 | 2561.1 | 2760.4 | 3752.2 | 4783.3 |
+| bte | 9.9 | 10.3 | 11.8 | 16.8 | 30.3 | 130.5 |
+| Quill, TSC clock type | 9.9 | 11.1 | 12.0 | 14.4 | 35.8 | 139.0 |
+| Quill | 10.2 | 11.2 | 12.8 | 17.0 | 34.3 | 137.8 |
+| fmtlog | 13.1 | 14.6 | 17.3 | 26.4 | 43.6 | 159.5 |
+| MS BinLog | 55.6 | 60.0 | 67.3 | 74.8 | 141.2 | 395.8 |
+| spdlog | 370.4 | 381.1 | 429.2 | 564.4 | 702.5 | 1114.7 |
+| Boost.Log | 2200.4 | 2279.1 | 2432.3 | 2807.3 | 4532.2 | 5627.0 |
+| g3log | 2212.9 | 2305.5 | 2495.2 | 2872.1 | 4336.7 | 5294.0 |
 
 4 threads:
 
 | Logger | 50th | 75th | 90th | 95th | 99th | 99.9th |
 |---|---:|---:|---:|---:|---:|---:|
-| bte | 6.6 | 7.7 | 8.9 | 12.6 | 22.4 | 74.6 |
-| Quill, TSC clock type | 8.0 | 8.6 | 10.0 | 15.4 | 25.4 | 34.7 |
-| Quill | 8.2 | 8.8 | 10.2 | 15.3 | 25.4 | 37.5 |
-| fmtlog | 13.8 | 16.9 | 23.8 | 27.3 | 33.4 | 165.9 |
-| MS BinLog | 44.4 | 51.6 | 58.5 | 62.3 | 92.5 | 293.3 |
-| spdlog | 1052.4 | 1307.8 | 1538.4 | 1693.9 | 2140.5 | 3215.7 |
-| Boost.Log | 4318.7 | 4813.8 | 5282.4 | 5415.6 | 5725.3 | 826928.4 |
-| g3log | 5309.9 | 5682.9 | 5960.3 | 6213.0 | 6725.0 | 851636.9 |
+| bte | 8.9 | 10.4 | 12.0 | 14.2 | 27.6 | 123.4 |
+| Quill, TSC clock type | 10.6 | 11.2 | 12.9 | 18.9 | 31.7 | 160.0 |
+| Quill | 10.9 | 11.5 | 13.2 | 17.5 | 30.9 | 158.7 |
+| fmtlog | 17.3 | 20.6 | 22.3 | 25.4 | 39.3 | 166.8 |
+| MS BinLog | 55.8 | 59.7 | 64.0 | 70.2 | 128.1 | 362.9 |
+| spdlog | 974.4 | 1248.3 | 1465.1 | 1630.0 | 2271.8 | 101648.0 |
+| Boost.Log | 5021.0 | 5545.2 | 6279.6 | 6474.2 | 105388.0 | 191307.3 |
+| g3log | 6352.2 | 6888.4 | 7410.9 | 7965.2 | 106491.0 | 117059.0 |
 
 #### int, int, std::string
 
@@ -81,27 +83,27 @@ each cell is the median of the 5 runs. Sorted by the 90th percentile, as upstrea
 
 | Logger | 50th | 75th | 90th | 95th | 99th | 99.9th |
 |---|---:|---:|---:|---:|---:|---:|
-| Quill, TSC clock type | 19.7 | 20.4 | 21.7 | 26.0 | 39.5 | 86.5 |
-| Quill | 21.4 | 22.0 | 23.0 | 26.2 | 42.0 | 79.9 |
-| fmtlog | 25.6 | 26.2 | 28.3 | 32.6 | 46.7 | 202.7 |
-| bte | 20.8 | 22.6 | 30.4 | 32.5 | 52.8 | 132.3 |
-| MS BinLog | 58.2 | 63.7 | 71.2 | 77.5 | 131.1 | 384.1 |
-| spdlog | 367.5 | 377.9 | 392.3 | 415.7 | 589.7 | 1260.8 |
-| g3log | 1639.1 | 1861.2 | 2065.9 | 2147.1 | 2737.5 | 3721.7 |
-| Boost.Log | 1752.9 | 1940.1 | 2136.8 | 2235.5 | 3121.9 | 4072.1 |
+| Quill, TSC clock type | 26.9 | 28.4 | 29.8 | 33.1 | 48.7 | 145.5 |
+| bte | 28.6 | 29.6 | 31.5 | 35.7 | 63.0 | 185.8 |
+| Quill | 29.5 | 30.5 | 31.9 | 34.3 | 48.6 | 157.6 |
+| fmtlog | 31.5 | 32.5 | 34.5 | 38.5 | 52.6 | 153.4 |
+| MS BinLog | 64.9 | 70.5 | 80.5 | 86.6 | 126.4 | 439.2 |
+| spdlog | 319.2 | 329.4 | 361.3 | 448.8 | 644.7 | 946.3 |
+| g3log | 1701.2 | 1762.1 | 1878.1 | 2058.2 | 3283.8 | 4407.5 |
+| Boost.Log | 1761.6 | 1833.4 | 2083.3 | 2918.4 | 3846.6 | 4789.0 |
 
 4 threads:
 
 | Logger | 50th | 75th | 90th | 95th | 99th | 99.9th |
 |---|---:|---:|---:|---:|---:|---:|
-| Quill, TSC clock type | 21.4 | 25.0 | 26.3 | 31.7 | 47.7 | 67.4 |
-| Quill | 23.1 | 27.3 | 28.4 | 33.8 | 50.7 | 70.2 |
-| bte | 22.4 | 30.6 | 33.0 | 38.1 | 48.4 | 115.5 |
-| fmtlog | 26.4 | 40.3 | 45.3 | 49.5 | 74.2 | 199.1 |
-| MS BinLog | 58.9 | 70.1 | 79.2 | 83.0 | 106.3 | 302.6 |
-| spdlog | 1016.2 | 1298.8 | 1548.3 | 1724.2 | 2263.7 | 3493.8 |
-| Boost.Log | 3313.8 | 3731.2 | 4112.5 | 4253.1 | 4578.5 | 790846.9 |
-| g3log | 3982.8 | 4257.9 | 4474.0 | 4585.9 | 4889.4 | 826117.1 |
+| bte | 27.9 | 29.1 | 30.6 | 32.6 | 50.5 | 185.5 |
+| Quill, TSC clock type | 27.0 | 32.5 | 34.0 | 35.8 | 45.2 | 173.9 |
+| Quill | 29.5 | 35.3 | 36.6 | 38.1 | 46.7 | 158.1 |
+| fmtlog | 31.6 | 47.9 | 53.2 | 55.5 | 62.5 | 232.4 |
+| MS BinLog | 67.8 | 79.6 | 87.1 | 91.1 | 110.8 | 402.7 |
+| spdlog | 980.6 | 1284.0 | 1533.4 | 1728.7 | 2396.5 | 101729.4 |
+| Boost.Log | 3816.5 | 4327.9 | 4878.6 | 5055.8 | 103693.8 | 190314.9 |
+| g3log | 4890.3 | 5316.8 | 5660.6 | 5955.5 | 104083.1 | 177258.7 |
 
 #### int, int, literal
 
@@ -111,25 +113,25 @@ Upstream's Boost.Log program has no literal line.
 
 | Logger | 50th | 75th | 90th | 95th | 99th | 99.9th |
 |---|---:|---:|---:|---:|---:|---:|
-| bte | 7.1 | 7.4 | 9.3 | 21.6 | 26.9 | 78.0 |
-| fmtlog | 16.8 | 18.3 | 27.4 | 30.1 | 40.7 | 194.8 |
-| MS BinLog | 51.8 | 58.6 | 66.4 | 72.5 | 154.4 | 401.4 |
-| Quill, TSC clock type | 68.3 | 70.6 | 72.9 | 73.6 | 96.8 | 172.4 |
-| Quill | 69.7 | 72.4 | 74.5 | 75.7 | 103.2 | 192.4 |
-| spdlog | 400.4 | 415.0 | 432.4 | 466.6 | 675.1 | 1282.5 |
-| g3log | 1644.1 | 1846.7 | 2061.0 | 2151.0 | 2892.5 | 3833.7 |
+| bte | 9.8 | 10.2 | 13.5 | 22.5 | 36.7 | 142.6 |
+| fmtlog | 20.8 | 22.4 | 28.2 | 32.2 | 40.6 | 213.1 |
+| MS BinLog | 60.0 | 66.8 | 74.2 | 81.1 | 114.8 | 416.4 |
+| Quill, TSC clock type | 93.4 | 96.5 | 101.1 | 102.0 | 112.1 | 211.3 |
+| Quill | 66.8 | 89.5 | 102.6 | 103.4 | 105.3 | 254.1 |
+| spdlog | 344.1 | 355.1 | 378.7 | 418.3 | 647.1 | 1076.6 |
+| g3log | 1722.9 | 1780.0 | 1892.5 | 2095.1 | 3293.3 | 4227.3 |
 
 4 threads:
 
 | Logger | 50th | 75th | 90th | 95th | 99th | 99.9th |
 |---|---:|---:|---:|---:|---:|---:|
-| bte | 6.8 | 7.8 | 11.1 | 18.0 | 24.5 | 92.7 |
-| fmtlog | 17.9 | 28.1 | 31.5 | 34.0 | 46.0 | 213.1 |
-| MS BinLog | 53.5 | 62.6 | 69.4 | 72.9 | 112.4 | 307.9 |
-| Quill, TSC clock type | 63.8 | 72.6 | 75.0 | 76.9 | 84.8 | 109.0 |
-| Quill | 62.7 | 73.9 | 76.3 | 78.3 | 85.9 | 126.4 |
-| spdlog | 1045.7 | 1321.9 | 1570.0 | 1740.5 | 2232.2 | 3379.7 |
-| g3log | 4048.0 | 4328.5 | 4545.0 | 4666.5 | 5063.9 | 838457.8 |
+| bte | 9.0 | 10.7 | 14.5 | 22.0 | 31.2 | 167.1 |
+| fmtlog | 21.4 | 33.9 | 37.0 | 39.0 | 51.0 | 280.1 |
+| MS BinLog | 64.5 | 72.4 | 78.0 | 83.0 | 103.6 | 415.8 |
+| Quill | 49.6 | 64.2 | 89.2 | 94.2 | 103.6 | 205.8 |
+| Quill, TSC clock type | 52.5 | 93.1 | 96.5 | 99.3 | 102.8 | 235.8 |
+| spdlog | 1022.3 | 1338.3 | 1609.6 | 1816.3 | 2512.4 | 102244.4 |
+| g3log | 4836.9 | 5222.0 | 5535.0 | 5799.0 | 104005.8 | 111088.5 |
 
 #### The same line again
 
@@ -140,29 +142,59 @@ counted" is bte with its repeat count on; the line it writes is then `repeated N
 
 | Logger | 50th | 75th | 90th | 95th | 99th | 99.9th |
 |---|---:|---:|---:|---:|---:|---:|
-| bte, repeated line counted | 13.7 | 14.3 | 15.7 | 17.5 | 31.2 | 51.2 |
-| Quill, TSC clock type | 19.6 | 20.2 | 21.2 | 24.8 | 38.6 | 78.8 |
-| Quill | 21.4 | 22.1 | 23.2 | 26.8 | 42.4 | 92.3 |
-| fmtlog | 25.5 | 26.0 | 27.8 | 31.6 | 45.1 | 181.6 |
-| bte | 20.8 | 26.4 | 30.8 | 32.5 | 52.2 | 103.2 |
-| MS BinLog | 57.4 | 62.2 | 69.2 | 75.4 | 139.5 | 340.5 |
-| spdlog | 360.9 | 370.0 | 386.0 | 405.6 | 582.5 | 1177.1 |
-| g3log | 1603.8 | 1826.6 | 2017.7 | 2088.0 | 2688.2 | 3698.2 |
-| Boost.Log | 1711.1 | 1878.9 | 2063.0 | 2137.2 | 2923.2 | 3912.8 |
+| bte, repeated line counted | 17.8 | 18.8 | 19.9 | 22.8 | 38.0 | 55.7 |
+| Quill, TSC clock type | 27.1 | 28.3 | 29.9 | 32.8 | 48.5 | 153.0 |
+| bte | 28.2 | 29.4 | 31.3 | 34.7 | 61.8 | 158.9 |
+| Quill | 29.2 | 30.3 | 31.6 | 34.7 | 49.0 | 135.5 |
+| fmtlog | 31.4 | 32.6 | 34.8 | 38.6 | 51.2 | 196.3 |
+| MS BinLog | 66.0 | 71.1 | 78.4 | 85.2 | 120.1 | 388.9 |
+| spdlog | 299.1 | 310.3 | 339.6 | 405.5 | 604.3 | 931.0 |
+| g3log | 1645.7 | 1697.3 | 1807.1 | 1959.4 | 3220.4 | 4272.5 |
+| Boost.Log | 1704.5 | 1847.4 | 2053.6 | 2331.1 | 3588.8 | 4450.3 |
 
 4 threads:
 
 | Logger | 50th | 75th | 90th | 95th | 99th | 99.9th |
 |---|---:|---:|---:|---:|---:|---:|
-| bte, repeated line counted | 14.8 | 16.4 | 22.2 | 23.1 | 26.8 | 44.3 |
-| Quill, TSC clock type | 21.5 | 25.0 | 26.4 | 31.9 | 47.1 | 69.6 |
-| Quill | 23.2 | 27.1 | 28.2 | 33.1 | 46.9 | 69.2 |
-| bte | 23.3 | 30.6 | 32.8 | 38.1 | 48.0 | 100.3 |
-| fmtlog | 26.2 | 40.7 | 46.4 | 61.7 | 75.6 | 197.0 |
-| MS BinLog | 57.8 | 69.4 | 78.0 | 81.7 | 107.3 | 302.8 |
-| spdlog | 1020.5 | 1299.1 | 1545.3 | 1712.6 | 2200.6 | 3480.5 |
-| Boost.Log | 3291.5 | 3684.4 | 4070.7 | 4201.0 | 4481.3 | 823730.4 |
-| g3log | 4044.6 | 4334.7 | 4561.3 | 4675.6 | 5067.3 | 838873.4 |
+| bte, repeated line counted | 16.7 | 17.6 | 18.8 | 19.6 | 30.6 | 52.3 |
+| bte | 27.8 | 29.1 | 30.8 | 33.0 | 53.6 | 201.8 |
+| Quill, TSC clock type | 27.1 | 32.3 | 33.7 | 35.5 | 45.9 | 155.1 |
+| Quill | 29.5 | 35.0 | 36.3 | 37.4 | 46.2 | 186.9 |
+| fmtlog | 31.5 | 47.7 | 52.7 | 55.0 | 61.1 | 197.1 |
+| MS BinLog | 66.2 | 76.8 | 83.4 | 87.2 | 106.6 | 379.5 |
+| spdlog | 951.2 | 1244.4 | 1471.1 | 1648.2 | 2334.5 | 101764.2 |
+| Boost.Log | 3792.0 | 4269.6 | 4785.5 | 4952.7 | 103652.4 | 190070.7 |
+| g3log | 4862.8 | 5318.4 | 5640.8 | 5921.0 | 103992.1 | 108630.6 |
+
+#### Six arguments, three of them strings
+
+Upstream's `multi_str` line; both `std::string` are too long for the short string buffer.
+
+1 thread:
+
+| Logger | 50th | 75th | 90th | 95th | 99th | 99.9th |
+|---|---:|---:|---:|---:|---:|---:|
+| Quill, TSC clock type | 44.3 | 47.3 | 51.8 | 58.7 | 80.4 | 224.7 |
+| Quill | 45.2 | 48.0 | 52.9 | 58.3 | 79.3 | 198.8 |
+| bte | 41.4 | 46.3 | 54.5 | 59.3 | 77.8 | 207.3 |
+| fmtlog | 52.9 | 57.5 | 61.1 | 63.9 | 74.0 | 321.5 |
+| MS BinLog | 106.4 | 114.1 | 124.7 | 140.5 | 179.3 | 450.3 |
+| spdlog | 509.3 | 524.2 | 560.9 | 633.0 | 947.2 | 1419.9 |
+| g3log | 2356.0 | 2434.5 | 2603.0 | 3017.4 | 4616.7 | 5697.0 |
+| Boost.Log | 2520.7 | 2617.8 | 2840.9 | 3213.4 | 5147.5 | 6086.5 |
+
+4 threads:
+
+| Logger | 50th | 75th | 90th | 95th | 99th | 99.9th |
+|---|---:|---:|---:|---:|---:|---:|
+| bte | 39.6 | 45.5 | 53.2 | 57.7 | 74.3 | 311.5 |
+| Quill, TSC clock type | 45.8 | 49.0 | 53.6 | 59.1 | 74.5 | 208.3 |
+| Quill | 45.9 | 49.2 | 54.5 | 61.1 | 77.3 | 220.8 |
+| fmtlog | 51.4 | 55.5 | 59.2 | 61.7 | 71.0 | 326.3 |
+| MS BinLog | 101.1 | 129.0 | 143.7 | 149.8 | 168.0 | 529.4 |
+| spdlog | 1230.2 | 1619.8 | 1930.3 | 2183.2 | 3102.6 | 102587.8 |
+| Boost.Log | 4410.1 | 5011.3 | 5978.1 | 6154.9 | 105432.4 | 191482.5 |
+| g3log | 5002.0 | 5585.8 | 6057.2 | 6419.1 | 105319.0 | 107510.9 |
 
 ### A thread's first log
 
