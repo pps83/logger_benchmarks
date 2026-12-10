@@ -183,6 +183,9 @@
   deriving from it, now compiles when the `Codec` of an element type is declared after it.
 - In C++20, sets and maps of `std::error_code` ordered with `std::greater`, such as
   `std::set<std::error_code, std::greater<>>`, now compile when passed to a log statement.
+- The `quill/std/` headers, such as `quill/std/Vector.h`, and the bundled fmt `ranges.h` and `std.h`
+  now compile after a function-like `check` macro, such as the ones Unreal Engine and Apple's
+  `<AssertMacros.h>` define.
 - If decoding a record throws, for example in a custom `Codec` or when an allocation fails, the
   backend reports it through `BackendOptions::error_notifier` and skips that record, instead of
   decoding it again on every poll, which stopped that thread's logging when the failure repeated.
@@ -275,7 +278,9 @@
   `CMAKE_BUILD_TYPE`, and gets no CPack configuration from Quill in its build directory. Before,
   Quill set the build type of every target of the project to `Release`.
 - The CMake package that Quill installs finds its headers in the directory that `QUILL_INC_DIR` sets.
-  A target that links `quill::quill` is compiled with C++17 or later.
+  A target that links `quill::quill` or `quill::fmtquill` is compiled with C++17 or later.
+- Configuring with CMake 3.12 or 3.13 and `QUILL_BUILD_EXAMPLES=ON` no longer fails with
+  `install TARGETS given no RUNTIME DESTINATION`.
 - A `RotatingFileSink` or `RotatingJsonFileSink` named `stdout` or `stderr` whose file fails to open
   when it is created no longer closes the standard output or error stream of the process.
 - A `BackendOptions::error_notifier` that logs through `simple_logger()` or
@@ -313,6 +318,8 @@
   `pthread_sigmask()` while it starts the backend thread. Before, it used `sigprocmask()`, whose effect
   in a process with several threads POSIX leaves unspecified.
 - `quill/sinks/LogfmtSink.h` compiles with GCC's `-Wcast-align=strict -Werror` on x86-64.
+- With GCC 8.5, the compiler of RHEL 8, logging an empty type with `DeferredFormatCodec` no longer
+  triggers `-Wmaybe-uninitialized`, which failed builds with `-Werror`.
 - On 32-bit RISC-V, loggers using `ClockSourceType::Tsc`, the default, read the full 64-bit time counter.
   Before, they read its low 32 bits only, which wrap within minutes and made the backend write wrong
   timestamps.
@@ -345,8 +352,10 @@
   with `<x86intrin.h>`. ([#1047](https://github.com/odygrd/quill/issues/1047))
 - Quill compiles on Cygwin, where it failed because `<sys/syscall.h>` is missing. `%(thread_id)` shows
   the Windows thread id of each thread there, as on Windows. ([#1049](https://github.com/odygrd/quill/issues/1049))
-- Quill's headers compile in CUDA sources (`.cu` files) with nvcc, without warnings. Before, `quill/LogFunctions.h`
-  crashed nvcc in C++20, `quill/Backend.h` failed to compile in C++17, and each `.cu` file got nvcc warnings.
+- Quill's headers compile in CUDA sources (`.cu` files) with nvcc from CUDA 12.0, the version that Ubuntu 24.04's
+  `nvidia-cuda-toolkit` installs, without warnings. Before, `quill/Backend.h` failed to compile in C++17 and crashed
+  nvcc 12.0, `quill/LogFunctions.h` crashed nvcc in C++20, nvcc 12.0 and 12.1 rejected the bundled fmt in C++20, and
+  each `.cu` file got nvcc warnings.
 
 ## v14.0.0
 

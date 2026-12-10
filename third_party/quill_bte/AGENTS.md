@@ -125,6 +125,16 @@ as two separate jobs: first identify the upstream delta, then port the Quill-spe
   - Keep the nvcc (CUDA 12+) suppressions that nvcc prints for every `.cu` file including Quill: warning 128
     around `compare` in `base.h`, and warning 2417 next to the GCC ones in `format.h`. The CUDA workflow fails on
     any nvcc warning, so it shows whether the target release still needs them.
+  - In `format.h`, the `FMTQUILL_USE_NONTYPE_TEMPLATE_ARGS` detection sets 0 for nvcc before CUDA 12.2
+    (`__CUDACC_VER_MAJOR__`, `__CUDACC_VER_MINOR__`), which rejects the `operator""_a` template in C++20. Keep it
+    while the CUDA workflow tests CUDA 12.0 or 12.1 in C++20, unless upstream has an equivalent case.
+  - In `ranges.h` and `std.h`, keep `#pragma push_macro("check")` and `#undef check` after the includes at the
+    top and `#pragma pop_macro("check")` just before the include guard's `#endif`. Unreal Engine and Apple's
+    `<AssertMacros.h>` define a function-like `check` macro, which breaks fmt's `check()` members. Drop it once
+    upstream renames them.
+  - In `ranges.h` and `std.h`, keep the `FMTQUILL_MSC_WARNING` push that disables MSVC warnings 4127 and 4702, and
+    its pop at the end. In `std.h`, keep `ignore_unused(out)` in `write_escaped_alternative` (GCC 8
+    `-Wunused-but-set-parameter`) and the GCC `-Wfloat-equal` suppression around the `std::complex` formatter.
   - In `format.h`, retain only the warning suppressions still needed by supported compilers, such as GCC/Clang
     `-Wfloat-equal`, `-Wsign-conversion` (the BSD `FILE` buffer code in `format-inl.h`) and GCC
     `-Wstringop-overflow` false positives.
@@ -401,6 +411,10 @@ activity distorts latency and throughput results.
 - Format Quill's C++ sources under `include/quill/`, `test/`, `examples/`, `docs/snippets/`, `benchmarks/` and `fuzz/`
   with clang-format and the repository's `.clang-format`. Exclude vendored sources, including
   `include/quill/bundled/` and `test/bundled/`, and the generated codecs in `examples/sbe_binary_data/sample/`.
+- Keep target lists and header lists in `CMakeLists.txt` files (`CMakeLists.txt`, `test/unit_tests/`,
+  `test/integration_tests/`, `examples/`, `docs/snippets/`, `fuzz/`, and `benchmarks/`) sorted alphabetically within
+  each unconditional list and each conditional `if (...)` block; keep conditional blocks grouped after the
+  unconditional list.
 - Follow existing codebase patterns.
 - Prefer readable, maintainable, low-overhead code.
 - After a change, reread the surrounding code as a whole. Remove redundant logic and simplify anything the change

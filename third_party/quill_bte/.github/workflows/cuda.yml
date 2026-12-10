@@ -21,21 +21,31 @@ on:
       - 'docs/**'
       - 'scripts/**'
 
+permissions:
+  contents: read
+
 # Compiles the tests as CUDA sources with nvcc and runs them. They contain no device code, so no GPU is needed
 jobs:
   build:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 120
-    container: nvidia/cuda:${{ matrix.cuda }}-devel-ubuntu24.04
+    container: nvidia/cuda:${{ matrix.cuda }}-devel-${{ matrix.ubuntu }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - cuda: 12.9.2
+          # The oldest CUDA 12, whose nvcc Ubuntu 24.04's nvidia-cuda-toolkit installs
+          - cuda: 12.0.1
+            ubuntu: ubuntu22.04
+            std: 17
+          - cuda: 12.0.1
+            ubuntu: ubuntu22.04
+            std: 20
+          - cuda: 13.5.0
+            ubuntu: ubuntu24.04
             std: 17
           - cuda: 13.5.0
-            std: 17
-          - cuda: 13.5.0
+            ubuntu: ubuntu24.04
             std: 20
 
     steps:
@@ -43,8 +53,15 @@ jobs:
 
       - name: Install dependencies
         run: |
-          apt-get update
+          apt-get -o Acquire::Retries=5 update
           apt-get -o Acquire::Retries=5 install -y --no-install-recommends cmake ninja-build
+
+      # The CMake 3.22 of Ubuntu 22.04 has no C++20 option for nvcc 12
+      - name: Install a newer CMake
+        if: matrix.ubuntu == 'ubuntu22.04' && matrix.std == 20
+        uses: jwlawson/actions-setup-cmake@v2
+        with:
+          cmake-version: '4.5.0'
 
       - name: Configure
         run: |

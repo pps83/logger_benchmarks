@@ -20,42 +20,43 @@ on:
       - 'docs/**'
       - 'scripts/**'
 
+permissions:
+  contents: read
+
 jobs:
   fuzz:
     name: Run ${{ matrix.fuzzer }}
-    runs-on: ubuntu-22.04
-    timeout-minutes: 90
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
         fuzzer:
+          - FUZZ_BacktraceStateMachine
           - FUZZ_BasicTypes
+          - FUZZ_BinaryData
+          - FUZZ_DynamicLogLevel
+          - FUZZ_JsonStructuredLogging
+          - FUZZ_LoggerLifecycle
+          - FUZZ_MdcState
+          - FUZZ_MegaEventCodec
+          - FUZZ_MultiSinkFilter
+          - FUZZ_Multithread
+          - FUZZ_QueueConfiguration
+          - FUZZ_QueueStress
+          - FUZZ_RotatingSink
           - FUZZ_StlContainers
           - FUZZ_UserDefinedDeferredFormat
           - FUZZ_UserDefinedDirectFormat
-          - FUZZ_QueueStress
-          - FUZZ_QueueConfiguration
-          - FUZZ_MegaEventCodec
-          - FUZZ_JsonStructuredLogging
-          - FUZZ_BinaryData
-          - FUZZ_Multithread
-          - FUZZ_DynamicLogLevel
-          - FUZZ_LoggerLifecycle
-          - FUZZ_RotatingSink
-          - FUZZ_BacktraceStateMachine
-          - FUZZ_MultiSinkFilter
-          - FUZZ_MdcState
 
     steps:
       - uses: actions/checkout@v5
 
       - name: Prepare
         run: |
-          wget -O - https://apt.llvm.org/llvm-snapshot.gpg.key | sudo apt-key add -
-          sudo add-apt-repository "deb http://apt.llvm.org/focal/ llvm-toolchain-focal-19 main"
           sudo apt-get update
           for i in {1..3}; do
-            sudo apt-get -o Acquire::Retries=3 install -y clang-19 libc++-19-dev libc++abi-19-dev && break || sleep 15
+            sudo apt-get -o Acquire::Retries=3 install -y clang-19 && break || sleep 15
           done
           sudo update-alternatives --install /usr/bin/clang++ clang++ /usr/bin/clang++-19 100
           sudo update-alternatives --install /usr/bin/clang clang /usr/bin/clang-19 100
