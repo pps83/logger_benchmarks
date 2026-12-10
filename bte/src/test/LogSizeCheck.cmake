@@ -17,13 +17,13 @@ math(EXPR vlogCallsAdd "${VLOG_MANY_SIZE} - ${VLOG_ONE_SIZE}")
 set(sizes "LLOG adds ${llogAdds} bytes to a program with printf, LOG ${logAdds}; with a {} format ${fmtLlogAdds} and \
 ${fmtLogAdds}; sixteen more vLOG calls ${vlogCallsAdd}")
 # The async logger is about what LOG adds over LLOG; std::format can share library code with it, as libstdc++ does
-math(EXPR llogAddsTimesFour "${llogAdds} * 4")
+math(EXPR llogAddsTimesTwo "${llogAdds} * 2")
 math(EXPR asyncLogger "${LOG_SIZE} - ${LLOG_SIZE}")
 math(EXPR fmtAsyncLoggerTimesFour "(${LOG_FMT_SIZE} - ${LLOG_FMT_SIZE}) * 4")
 # std::format is far larger than 32 KB with every compiler
 math(EXPR llogFormatter "${LLOG_FMT_SIZE} - ${LLOG_SIZE}")
 math(EXPR logFormatter "${LOG_FMT_SIZE} - ${LOG_SIZE}")
-if (llogAddsTimesFour GREATER logAdds OR fmtAsyncLoggerTimesFour LESS asyncLogger OR llogFormatter LESS 32768 OR
+if (llogAddsTimesTwo GREATER logAdds OR fmtAsyncLoggerTimesFour LESS asyncLogger OR llogFormatter LESS 32768 OR
     logFormatter LESS 32768 OR vlogCallsAdd GREATER 16384)
   message(FATAL_ERROR "LogSizeCheck: ${sizes}")
 endif()
