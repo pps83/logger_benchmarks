@@ -125,7 +125,7 @@ add_call_site_latency_benchmark(boost_log DISABLED
 # Quill's fastest call site: the TSC clock as its frontend's clock_type, no immediate flush check
 add_call_site_latency_benchmark(quill_tsc_clock_unbounded
   SOURCE benchmark_quill_call_site_latency.cpp LIBRARIES quill DEFINITIONS QUILL_BENCH_TSC_CLOCK
-  PAYLOADS int_int_double int_int_largestr int_int_literal SCENARIOS burst)
+  PAYLOADS int_int_double int_int_largestr int_int_literal multi_str SCENARIOS burst)
 
 # Upstream's int_int_double line with a string literal in place of the double, in the loggers the README compares
 add_call_site_latency_benchmark(quill_unbounded
@@ -145,7 +145,7 @@ add_call_site_latency_benchmark(g3log
 # it has no log levels and no std::vector support
 add_call_site_latency_benchmark(bte
   SOURCE benchmark_bte_call_site_latency.cpp LIBRARIES btelog_no_repeat
-  PAYLOADS int_int_double int_int_largestr int_int_literal)
+  PAYLOADS int_int_double int_int_largestr int_int_literal multi_str)
 
 # The same line on every call, in the loggers the README compares; bte also with its repeat count, which writes a
 # repeated line once and then counts it

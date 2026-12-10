@@ -4,6 +4,7 @@
 
 #include <stdio.h>
 #include <string>
+#include <string_view>
 
 #ifdef _WIN32
   #include <tlhelp32.h>
@@ -71,8 +72,15 @@ void bte_benchmark(std::vector<int32_t> thread_count_array, size_t num_iteration
 #elif defined(BENCH_INT_INT_LARGESTR)
   auto log_func = [](uint64_t i, uint64_t j, std::string const& s)
   { LOG("Logging int: {}, int: {}, string: {}", i, j, s); };
+#elif defined(BENCH_MULTI_STR)
+  auto log_func = [](uint64_t i, uint64_t j, BenchMultiStr const& ev)
+  {
+    LOG("req={} latency={:.3f}ms endpoint={} trace={} region={} status={}", ev.req_id + i + j, ev.latency_ms,
+        ev.endpoint, ev.trace_id, std::string_view{ev.region_owner}, ev.status);
+  };
 #else
-  static_assert(false, "define BENCH_INT_INT_DOUBLE, BENCH_INT_INT_LITERAL or BENCH_INT_INT_LARGESTR");
+  static_assert(false,
+                "define BENCH_INT_INT_DOUBLE, BENCH_INT_INT_LITERAL, BENCH_INT_INT_LARGESTR or BENCH_MULTI_STR");
 #endif
 
   auto on_start = []()
