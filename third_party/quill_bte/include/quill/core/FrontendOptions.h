@@ -7,10 +7,11 @@
 #pragma once
 
 #include "quill/core/Attributes.h"
-#include "quill/core/ClockSource.h"
-#include "quill/core/Common.h"
+#include "quill/core/ClockSource.h" // IWYU pragma: export
+#include "quill/core/Common.h"      // IWYU pragma: export
 
 #ifndef QUILL_MODULE
+  #include <cstddef>
   #include <cstdint>
 #endif
 
@@ -54,6 +55,13 @@ struct FrontendOptions
    * Explicit flush_log() calls and internal control events remain available.
    */
   static constexpr bool enable_immediate_flush = true;
+
+  /**
+   * Set to false to skip the logger's level check for text macros governed by
+   * QUILL_COMPILE_ACTIVE_LOG_LEVEL and for binary writes. Macro-free functions, dynamic macros
+   * and backtrace macros always check the logger's level.
+   */
+  static constexpr bool check_runtime_log_level = true;
 
   /**
    * Each frontend thread has its own queue, which can be configured with various options:

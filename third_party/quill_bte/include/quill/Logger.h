@@ -6,18 +6,24 @@
 
 #pragma once
 
-#include "quill/UserClockSource.h"
+#include "quill/UserClockSource.h" // IWYU pragma: export
 #include "quill/core/Attributes.h"
+#include "quill/core/BoundedSPSCQueue.h"
 #include "quill/core/ChronoTimeUtils.h"
+#include "quill/core/ClockSource.h"
 #include "quill/core/Codec.h"
 #include "quill/core/Common.h"
-#include "quill/core/FrontendOptions.h"
-#include "quill/core/LogLevel.h"
+#include "quill/core/FrontendOptions.h" // IWYU pragma: export
+#include "quill/core/LogLevel.h"        // IWYU pragma: export
 #include "quill/core/LoggerBase.h"
-#include "quill/core/MacroMetadata.h"
-#include "quill/core/Metric.h"
+#include "quill/core/MacroMetadata.h"           // IWYU pragma: export
+#include "quill/core/Metric.h"                  // IWYU pragma: export
+#include "quill/core/PatternFormatterOptions.h" // IWYU pragma: export
+#include "quill/core/QuillError.h"              // IWYU pragma: export
 #include "quill/core/Rdtsc.h"
+#include "quill/core/ThreadContextManager.h"
 #include "quill/core/ThreadPrimitives.h"
+#include "quill/core/UnboundedSPSCQueue.h"
 
 #ifndef QUILL_MODULE
   #include <atomic>
@@ -29,7 +35,6 @@
   #include <string>
   #include <string_view>
   #include <type_traits>
-  #include <utility>
   #include <vector>
 #endif
 
@@ -181,6 +186,12 @@ public:
   static_assert(std::is_base_of_v<FrontendOptions, frontend_options_t>,
                 "Custom frontend options must derive from quill::FrontendOptions");
 
+  /**
+   * @private Declared only. The log macros read the frontend options of a logger handle with
+   * decltype(logger->frontend_options_tag()), which needs its `operator->` and no `operator*`.
+   */
+  static frontend_options_t frontend_options_tag();
+
   using clock_type = typename frontend_options_t::clock_type;
 
   static constexpr bool using_runtime_clock = std::is_same_v<clock_type, ClockSource>;
@@ -246,7 +257,15 @@ public:
 
     if (QUILL_UNLIKELY(thread_context == nullptr))
     {
-      return _log_statement_noinline<Args...>(macro_metadata, 0, nullptr, static_cast<Args&&>(fmt_args)...);
+      if constexpr (using_runtime_clock)
+      {
+        return _log_statement_noinline<Args...>(macro_metadata, 0, nullptr, static_cast<Args&&>(fmt_args)...);
+      }
+      else
+      {
+        return _log_statement_noinline_cold<Args...>(macro_metadata, 0, nullptr,
+                                                     static_cast<Args&&>(fmt_args)...);
+      }
     }
 
     queue_t& queue = thread_context->get_spsc_queue<frontend_options_t::queue_type>();
@@ -260,8 +279,16 @@ public:
     if (QUILL_UNLIKELY(reservation.write_buffer == nullptr))
     {
       // Pass the computed size: the size cache already holds this call's encoded arguments
-      return _log_statement_noinline<Args...>(macro_metadata, total_size, nullptr,
-                                              static_cast<Args&&>(fmt_args)...);
+      if constexpr (using_runtime_clock)
+      {
+        return _log_statement_noinline<Args...>(macro_metadata, total_size, nullptr,
+                                                static_cast<Args&&>(fmt_args)...);
+      }
+      else
+      {
+        return _log_statement_noinline_cold<Args...>(macro_metadata, total_size, nullptr,
+                                                     static_cast<Args&&>(fmt_args)...);
+      }
     }
 
     if (total_size > detail::prefetched_record_min_size)
@@ -294,9 +321,9 @@ public:
    * Push a binary record to the spsc queue to be written by the backend thread.
    *
    * The backend passes the bytes as they are to Sink::write_binary() of each sink of this logger.
-   * They are not formatted: the log level, the pattern formatter and the sink filters do not apply
-   * to a binary record, and it never triggers an immediate flush. It is ordered by timestamp with
-   * the other events.
+   * With FrontendOptions::check_runtime_log_level enabled, LogLevel::None suppresses binary writes.
+   * Other levels admit them. Binary records bypass formatting, sink filters and immediate flushing,
+   * and are ordered by timestamp with the other events.
    *
    * @note This function is thread-safe. The bytes are copied, so `data` may be changed or
    * destroyed after it returns.
@@ -307,10 +334,24 @@ public:
    * @param data the bytes to write
    * @param size the number of bytes, at most max_binary_record_size
    *
-   * @throws QuillError if the record is larger than max_binary_record_size
-   * @return true if the record is written to the queue, false if it is dropped
+   * @throws QuillError if an enabled record is larger than max_binary_record_size
+   * @return true if the record is written to the queue, false if it is disabled or dropped
    */
   QUILL_ATTRIBUTE_HOT bool log_binary(MacroMetadata const* macro_metadata, void const* data, size_t size)
+  {
+    if constexpr (frontend_options_t::check_runtime_log_level)
+    {
+      if (get_log_level() == LogLevel::None)
+      {
+        return false;
+      }
+    }
+
+    return enqueue_binary(macro_metadata, data, size);
+  }
+
+  /** @private Shared by LOG_BINARY and log_binary() after level filtering. */
+  QUILL_ATTRIBUTE_HOT bool enqueue_binary(MacroMetadata const* macro_metadata, void const* data, size_t size)
   {
     QUILL_ASSERT(macro_metadata->event() == MacroMetadata::Event::Binary,
                  "log_binary() should only be called with MacroMetadata::Event::Binary");
@@ -341,12 +382,20 @@ public:
    * @param size the number of bytes of the data. The two sizes add up to at most
    * max_binary_record_size
    *
-   * @throws QuillError if the record is larger than max_binary_record_size
-   * @return true if the record is written to the queue, false if it is dropped
+   * @throws QuillError if an enabled record is larger than max_binary_record_size
+   * @return true if the record is written to the queue, false if it is disabled or dropped
    */
   QUILL_ATTRIBUTE_HOT bool log_binary(MacroMetadata const* macro_metadata, void const* header,
                                       size_t header_size, void const* data, size_t size)
   {
+    if constexpr (frontend_options_t::check_runtime_log_level)
+    {
+      if (get_log_level() == LogLevel::None)
+      {
+        return false;
+      }
+    }
+
     QUILL_ASSERT(macro_metadata->event() == MacroMetadata::Event::Binary,
                  "log_binary() should only be called with MacroMetadata::Event::Binary");
 
@@ -400,7 +449,14 @@ public:
 
     if (QUILL_UNLIKELY(thread_context == nullptr))
     {
-      return _publish_metric_noinline(metric_metadata, value);
+      if constexpr (using_runtime_clock)
+      {
+        return _publish_metric_noinline(metric_metadata, value);
+      }
+      else
+      {
+        return _publish_metric_noinline_cold(metric_metadata, value);
+      }
     }
 
     queue_t& queue = thread_context->get_spsc_queue<frontend_options_t::queue_type>();
@@ -411,7 +467,14 @@ public:
 
     if (QUILL_UNLIKELY(reservation.write_buffer == nullptr))
     {
-      return _publish_metric_noinline(metric_metadata, value);
+      if constexpr (using_runtime_clock)
+      {
+        return _publish_metric_noinline(metric_metadata, value);
+      }
+      else
+      {
+        return _publish_metric_noinline_cold(metric_metadata, value);
+      }
     }
 
     // Since the decoder ptr is unused in the header we can use it to store the value
@@ -448,8 +511,7 @@ public:
    * @return true if queued, false if dropped by the configured queue policy
    */
   bool publish_dynamic_metric(std::string_view metric_name,
-                              std::initializer_list<std::pair<std::string_view, std::string_view>> labels,
-                              double value)
+                              std::initializer_list<MetricLabelView> labels, double value)
   {
     return _publish_dynamic_metric(metric_name, labels, value);
   }
@@ -563,8 +625,16 @@ public:
         if (QUILL_UNLIKELY(thread_context == nullptr))
         {
           detail::StaticRuntimeMetadata const metadata_copy{metadata};
-          return _log_statement_noinline<Args...>(macro_metadata, 0, &metadata_copy,
-                                                  static_cast<Args&&>(fmt_args)...);
+          if constexpr (using_runtime_clock)
+          {
+            return _log_statement_noinline<Args...>(macro_metadata, 0, &metadata_copy,
+                                                    static_cast<Args&&>(fmt_args)...);
+          }
+          else
+          {
+            return _log_statement_noinline_cold<Args...>(macro_metadata, 0, &metadata_copy,
+                                                         static_cast<Args&&>(fmt_args)...);
+          }
         }
 
         queue_t& queue = thread_context->get_spsc_queue<frontend_options_t::queue_type>();
@@ -579,8 +649,16 @@ public:
         if (QUILL_UNLIKELY(reservation.write_buffer == nullptr))
         {
           detail::StaticRuntimeMetadata const metadata_copy{metadata};
-          return _log_statement_noinline<Args...>(macro_metadata, total_size, &metadata_copy,
-                                                  static_cast<Args&&>(fmt_args)...);
+          if constexpr (using_runtime_clock)
+          {
+            return _log_statement_noinline<Args...>(macro_metadata, total_size, &metadata_copy,
+                                                    static_cast<Args&&>(fmt_args)...);
+          }
+          else
+          {
+            return _log_statement_noinline_cold<Args...>(macro_metadata, total_size, &metadata_copy,
+                                                         static_cast<Args&&>(fmt_args)...);
+          }
         }
 
         if (total_size > detail::prefetched_record_min_size)
@@ -1090,6 +1168,9 @@ private:
 
   /**
    * Reserves space for a metric when the fast path cannot commit it directly.
+   * A runtime-selected system or user clock takes this path on every publish_metric() call.
+   * Keep in sync with _publish_metric_noinline_cold() (duplicated instead of sharing an
+   * always-inline helper to avoid extra template/optimizer overhead).
    */
   QUILL_NODISCARD QUILL_NOINLINE QUILL_NOCLONE bool _publish_metric_noinline(MetricMetadata const* metric_metadata,
                                                                              double value)
@@ -1122,9 +1203,48 @@ private:
   }
 
   /**
+   * With a compile-time clock, this writer runs only on thread-context initialization or when a
+   * cached queue reservation misses. The backend may already have freed space.
+   * Keep in sync with _publish_metric_noinline().
+   */
+  QUILL_NODISCARD QUILL_NOINLINE QUILL_NOCLONE QUILL_ATTRIBUTE_COLD bool _publish_metric_noinline_cold(
+    MetricMetadata const* metric_metadata, double value)
+  {
+    detail::ThreadContext* const thread_context = _local_thread_context();
+    if (QUILL_UNLIKELY(thread_context == nullptr))
+    {
+      return false;
+    }
+
+    queue_t& queue = thread_context->get_spsc_queue<frontend_options_t::queue_type>();
+
+    constexpr size_t total_size = s_header_size;
+
+    std::byte* const write_begin = _reserve_queue_space(queue, total_size, metric_metadata, thread_context);
+
+    if (QUILL_UNLIKELY(write_begin == nullptr))
+    {
+      return false;
+    }
+
+    uint64_t value_bits;
+    std::memcpy(&value_bits, &value, sizeof(value_bits));
+
+    _encode_header(write_begin, metric_metadata, value_bits);
+
+    queue.finish_and_commit_write(total_size);
+
+    return true;
+  }
+
+  /**
    * Slow path for log_statement() and log_statement_macro_free(). Small, safely copyable arguments
    * are accepted by value so the hot caller can keep them in registers; all other arguments retain
    * their original reference type.
+   * A runtime-selected system or user clock takes this path on every log_statement() call and
+   * every literal-record log_statement_macro_free() call. Keep the body in sync with
+   * _log_statement_noinline_cold(). A shared helper adds a template instantiation per argument
+   * signature even when forced inline.
    * @param total_size the encoded size computed by the caller, or zero to compute it here.
    * Computing it twice would run a DirectFormatCodec formatter twice for one log call.
    * @param static_runtime_metadata the metadata that log_statement_macro_free() writes after the
@@ -1191,21 +1311,69 @@ private:
     return true;
   }
 
-  QUILL_NODISCARD static std::string_view _label_key(MetricLabel const& label) noexcept
+  /**
+   * With a compile-time clock, this writer runs only on thread-context initialization or when a
+   * cached queue reservation misses. The backend may already have freed space.
+   * Keep in sync with _log_statement_noinline().
+   */
+  template <typename... OriginalArgs>
+  QUILL_NODISCARD QUILL_NOINLINE QUILL_NOCLONE QUILL_ATTRIBUTE_COLD bool _log_statement_noinline_cold(
+    MacroMetadata const* macro_metadata, size_t total_size, detail::StaticRuntimeMetadata const* static_runtime_metadata,
+    typename detail::slow_path_arg<OriginalArgs>::type... fmt_args)
   {
-    return label.key;
-  }
-  QUILL_NODISCARD static std::string_view _label_value(MetricLabel const& label) noexcept
-  {
-    return label.value;
-  }
-  QUILL_NODISCARD static std::string_view _label_key(std::pair<std::string_view, std::string_view> const& label) noexcept
-  {
-    return label.first;
-  }
-  QUILL_NODISCARD static std::string_view _label_value(std::pair<std::string_view, std::string_view> const& label) noexcept
-  {
-    return label.second;
+    detail::ThreadContext* const thread_context = _local_thread_context();
+    if (QUILL_UNLIKELY(thread_context == nullptr))
+    {
+      return false;
+    }
+
+    queue_t& queue = thread_context->get_spsc_queue<frontend_options_t::queue_type>();
+
+    if (total_size == 0)
+    {
+      size_t const metadata_size = static_runtime_metadata ? sizeof(detail::StaticRuntimeMetadata) : 0u;
+      total_size = s_header_size + metadata_size + detail::args_size_prefix_v<OriginalArgs...> +
+        detail::compute_encoded_size_and_cache_string_lengths(
+                     thread_context->get_conditional_arg_size_cache(), fmt_args...);
+    }
+
+    std::byte* const write_begin = _reserve_queue_space(queue, total_size, macro_metadata, thread_context);
+
+    if (QUILL_UNLIKELY(write_begin == nullptr))
+    {
+      return false;
+    }
+
+    if (total_size > detail::prefetched_record_min_size)
+    {
+      detail::prefetch_record_for_write(write_begin, total_size);
+    }
+
+    std::byte* write_buffer = write_begin + s_header_size;
+
+    if (static_runtime_metadata != nullptr)
+    {
+      detail::encode_static_runtime_metadata(write_buffer, *static_runtime_metadata);
+    }
+
+    detail::encode_args_size<detail::framed_record_v<OriginalArgs...>>(write_buffer, write_begin + total_size);
+    detail::encode(write_buffer, thread_context->get_conditional_arg_size_cache(),
+                   static_cast<OriginalArgs&&>(fmt_args)...);
+
+    QUILL_ASSERT_WITH_FMT(
+      total_size == static_cast<size_t>(write_buffer - write_begin),
+      "Encoded bytes mismatch in _log_statement_noinline_cold(): total_size=%zu, "
+      "actual_encoded=%zu, msg=\"%s\"",
+      total_size, static_cast<size_t>(write_buffer - write_begin),
+      static_runtime_metadata ? static_runtime_metadata->fmt : macro_metadata->message_format());
+
+    _encode_header(write_begin, macro_metadata,
+                   reinterpret_cast<uintptr_t>(detail::decoder_ptr<OriginalArgs...>));
+
+    queue.finish_and_commit_write(total_size);
+    _flush_after_log_statement_if_needed(macro_metadata);
+
+    return true;
   }
 
   /** Encodes the metric name, label count and each label's key and value after the header. */
@@ -1238,7 +1406,7 @@ private:
     for (auto const& label : labels)
     {
       total_size += detail::compute_encoded_size_and_cache_string_lengths(
-        size_cache, _label_key(label), _label_value(label));
+        size_cache, std::string_view{label.key}, std::string_view{label.value});
     }
 
     queue_t& queue = thread_context->get_spsc_queue<frontend_options_t::queue_type>();
@@ -1256,7 +1424,7 @@ private:
 
     for (auto const& label : labels)
     {
-      detail::encode(write_buffer, size_cache, _label_key(label), _label_value(label));
+      detail::encode(write_buffer, size_cache, std::string_view{label.key}, std::string_view{label.value});
     }
 
     uint64_t value_bits;

@@ -21,6 +21,7 @@ static constexpr size_t number_of_messages = 1000;
 struct LogsAtThreadExit
 {
   Logger* logger{nullptr};
+  Logger* removed_logger{nullptr};
   bool* released_when_logging{nullptr};
 
   ~LogsAtThreadExit()
@@ -29,15 +30,18 @@ struct LogsAtThreadExit
     {
       *released_when_logging = detail::FrontendThreadState::released;
       LOG_INFO(logger, "logged after release");
+      // The thread cannot queue the request, and the running backend must not be waited for
+      Frontend::remove_logger_blocking(removed_logger);
     }
   }
 };
 
 /***/
-void log_then_exit(Logger* logger, bool* released_when_logging)
+void log_then_exit(Logger* logger, Logger* removed_logger, bool* released_when_logging)
 {
   thread_local LogsAtThreadExit logs_at_exit;
   logs_at_exit.logger = logger;
+  logs_at_exit.removed_logger = removed_logger;
   logs_at_exit.released_when_logging = released_when_logging;
   LOG_INFO(logger, "logged before exit");
   logger->flush_log();
@@ -65,15 +69,20 @@ TEST_CASE("log_after_thread_context_released")
   file_sink_config.set_open_mode('w');
   auto file_sink =
     Frontend::create_or_get_sink<FileSink>(filename, file_sink_config, FileEventNotifier{});
+  Logger* removed_logger = Frontend::create_or_get_logger("removed_logger", file_sink);
   Logger* logger = Frontend::create_or_get_logger("logger", std::move(file_sink));
 
   bool released_when_logging{false};
-  std::thread exiting{log_then_exit, logger, &released_when_logging};
+  std::thread exiting{log_then_exit, logger, removed_logger, &released_when_logging};
   exiting.join();
   REQUIRE(released_when_logging);
 
-  // May take over the released context once the backend pools it
-  std::this_thread::sleep_for(std::chrono::milliseconds{50});
+  // The backend removes the logger and takes the released context back, and the next thread logs as usual
+  while (Frontend::get_logger("removed_logger") ||
+         detail::ThreadContextManager::instance().has_invalid_thread_context())
+  {
+    std::this_thread::yield();
+  }
   std::thread next{log_messages, logger};
   next.join();
 

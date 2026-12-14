@@ -7,20 +7,29 @@
 #pragma once
 
 #include "quill/backend/BackendManager.h"
-#include "quill/backend/BackendOptions.h"
-#include "quill/backend/SignalHandler.h"
+#include "quill/backend/BackendOptions.h" // IWYU pragma: export
+#include "quill/backend/BackendWorker.h"
+#include "quill/backend/ManualBackendWorker.h" // IWYU pragma: export
+#include "quill/backend/SignalHandler.h"       // IWYU pragma: export
+#include "quill/backend/ThreadUtilities.h"
 #include "quill/core/Attributes.h"
+#include "quill/core/FrontendOptions.h" // IWYU pragma: export
 #include "quill/core/MetricManager.h"
-#include "quill/core/QuillError.h"
+#include "quill/core/QuillError.h" // IWYU pragma: export
 #include "quill/core/ThreadContextManager.h"
 
 #ifndef QUILL_MODULE
   #include <atomic>
-  #include <csignal>
   #include <cstdint>
   #include <cstdlib>
   #include <mutex>
+  #include <string>
   #include <thread>
+  #include <vector>
+#endif
+
+#if !defined(_WIN32)
+  #include <signal.h>
 #endif
 
 QUILL_BEGIN_NAMESPACE

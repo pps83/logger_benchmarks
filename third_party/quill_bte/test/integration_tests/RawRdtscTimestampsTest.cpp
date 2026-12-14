@@ -1,6 +1,7 @@
 #include "doctest/doctest.h"
 
 #include "quill/Backend.h"
+#include "quill/BackendTscClock.h"
 #include "quill/Frontend.h"
 #include "quill/LogMacros.h"
 #include "quill/core/QuillError.h"
@@ -55,6 +56,31 @@ TEST_CASE("raw_rdtsc_timestamps")
 
   Frontend::remove_logger(logger);
   Backend::stop();
+}
+
+/**
+ * The interval at which the backend would set its clock does not matter when it has none
+ */
+TEST_CASE("raw_rdtsc_timestamps_fall_back_to_the_system_clock_with_a_long_sleep")
+{
+  BackendOptions bo;
+  bo.error_notifier = [](std::string const&) {};
+  bo.raw_rdtsc_timestamps = true;
+  bo.log_timestamp_ordering_grace_period = std::chrono::microseconds{0};
+  bo.sleep_duration = std::chrono::seconds{1};
+  bo.rdtsc_resync_interval = std::chrono::milliseconds{500};
+  Backend::start(bo);
+
+  auto const before = std::chrono::system_clock::now().time_since_epoch();
+  auto const now = BackendTscClock::now().time_since_epoch();
+  auto const after = std::chrono::system_clock::now().time_since_epoch();
+  bool const in_order = (now >= before) && (now <= after);
+  auto const converted = BackendTscClock::to_time_point(BackendTscClock::rdtsc()).time_since_epoch().count();
+
+  Backend::stop();
+
+  REQUIRE(in_order);
+  REQUIRE_EQ(converted, 0);
 }
 
 /**

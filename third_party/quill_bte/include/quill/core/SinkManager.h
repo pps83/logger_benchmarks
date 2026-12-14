@@ -16,6 +16,7 @@
   #include <algorithm>
   #include <atomic>
   #include <cstdint>
+  #include <filesystem>
   #include <memory>
   #include <string>
   #include <type_traits>

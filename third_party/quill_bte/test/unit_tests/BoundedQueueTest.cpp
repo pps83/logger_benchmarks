@@ -379,6 +379,11 @@ TEST_CASE("bounded_queue_without_prefault_faults_in_only_the_pages_written")
 
   std::byte* const storage = buffer.prepare_write(8u);
   REQUIRE(storage);
+#if defined(__linux__)
+  // A transparent huge page would bring in the whole queue with the first write. Only a kernel without
+  // them refuses this, so the result does not matter
+  (void)::madvise(storage, capacity, MADV_NOHUGEPAGE);
+#endif
   std::memset(storage, 1, 8u);
   buffer.finish_write(8u);
   buffer.commit_write();

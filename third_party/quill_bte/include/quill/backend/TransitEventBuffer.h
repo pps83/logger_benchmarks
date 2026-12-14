@@ -10,10 +10,13 @@
 #include "quill/backend/TransitEvent.h"
 #include "quill/bundled/fmt/format.h"
 #include "quill/core/Attributes.h"
+#include "quill/core/LogLevel.h"
+#include "quill/core/MacroMetadata.h"
 #include "quill/core/MathUtilities.h"
 
 #ifndef QUILL_MODULE
   #include <cstddef>
+  #include <cstdint>
   #include <cstring>
   #include <utility>
   #include <vector>

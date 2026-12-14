@@ -16,7 +16,9 @@
 #include "quill/backend/BackendUtilities.h"
 #include "quill/backend/BackendWorkerLock.h"
 #include "quill/backend/BacktraceStorage.h"
+#include "quill/backend/FrontendDefinitions.h"
 #include "quill/backend/NamedArgsFormat.h"
+#include "quill/backend/NamedArgsTemplate.h"
 #include "quill/backend/NamedArgsTemplateCache.h"
 #include "quill/backend/PatternFormatter.h"
 #include "quill/backend/RdtscClock.h"
@@ -39,18 +41,23 @@
 #include "quill/core/MathUtilities.h"
 #include "quill/core/Metric.h"
 #include "quill/core/MetricManager.h"
+#include "quill/core/PatternFormatterOptions.h"
 #include "quill/core/QuillError.h"
 #include "quill/core/SinkManager.h"
 #include "quill/core/ThreadContextManager.h"
 #include "quill/core/ThreadPrimitives.h"
 #include "quill/core/TimeUtilities.h"
 #include "quill/core/UnboundedSPSCQueue.h"
+#include "quill/sinks/BinaryRecord.h"
+#include "quill/sinks/LogRecord.h"
+#include "quill/sinks/MetricRecord.h"
 #include "quill/sinks/Sink.h"
 
-#include "quill/bundled/fmt/base.h"
+#include "quill/bundled/fmt/format.h"
 
 #ifndef QUILL_MODULE
   #include <algorithm>
+  #include <array>
   #include <atomic>
   #include <chrono>
   #include <condition_variable>
@@ -64,11 +71,11 @@
   #include <limits>
   #include <memory>
   #include <mutex>
-  #include <new>
   #include <optional>
   #include <string>
   #include <string_view>
   #include <thread>
+  #include <type_traits>
   #include <unordered_map>
   #include <utility>
   #include <vector>
@@ -180,6 +187,16 @@ public:
   }
 
   /**
+   * @return whether the timeout has passed since start. The longest durations overflow a deadline
+   */
+  QUILL_NODISCARD static bool has_elapsed(std::chrono::steady_clock::time_point start,
+                                          std::chrono::steady_clock::time_point now,
+                                          std::chrono::nanoseconds timeout) noexcept
+  {
+    return (now - start) >= timeout;
+  }
+
+  /**
    * The second half of flush_all: waits until the backend served the request or the timeout passes.
    * Called again after a timeout, it still waits for the messages queued before the request, not
    * for later ones.
@@ -193,10 +210,10 @@ public:
       return false;
     }
 
-    auto const deadline = std::chrono::steady_clock::now() + timeout;
+    auto const start = std::chrono::steady_clock::now();
     while (_flush_all_completed.load(std::memory_order_acquire) < request)
     {
-      if (std::chrono::steady_clock::now() >= deadline)
+      if (has_elapsed(start, std::chrono::steady_clock::now(), timeout))
       {
         return false;
       }
@@ -314,8 +331,7 @@ public:
     validate_options(options);
 
     // _init sets it again on the backend thread; clock conversions may run before that
-    _is_rdtsc_clock_config_valid.store(options.sleep_duration <= options.rdtsc_resync_interval,
-                                       std::memory_order_relaxed);
+    _is_rdtsc_clock_config_valid.store(_is_rdtsc_resync_possible(options), std::memory_order_relaxed);
 
     std::unique_ptr<BackendWorkerLock> backend_worker_lock;
     if (options.check_backend_singleton_instance)
@@ -920,8 +936,7 @@ private:
     _draining_shutdown_diagnostics = false;
     _last_error_notification.clear();
     _next_error_notification_time = std::chrono::steady_clock::now();
-    _is_rdtsc_clock_config_valid.store(_options.sleep_duration <= _options.rdtsc_resync_interval,
-                                       std::memory_order_relaxed);
+    _is_rdtsc_clock_config_valid.store(_is_rdtsc_resync_possible(_options), std::memory_order_relaxed);
 
     // ManualBackendWorker::init() calls _init() directly, so validate here as well.
     validate_options(_options);
@@ -1015,112 +1030,97 @@ private:
   void _clear_backend_running_flag() noexcept { LoggerBase::set_backend_running(false); }
 
   /**
-   * The time a flush_all request was taken, in each clock's timestamps
+   * Whether the backend wakes often enough to keep its TSC clock right; with raw timestamps it has none
    */
-  struct FlushAllCutoff
+  QUILL_NODISCARD static bool _is_rdtsc_resync_possible(BackendOptions const& options) noexcept
   {
-    uint64_t tsc;
-    uint64_t system;
-    uint64_t rdtsc_value; // the counter when the request was taken
-  };
-
-  QUILL_NODISCARD FlushAllCutoff _flush_all_cutoff_now() const
-  {
-    FlushAllCutoff cutoff{(std::numeric_limits<uint64_t>::max)(), detail::get_system_time_ns(),
-                          detail::rdtsc()};
-    _convert_flush_all_cutoff(cutoff);
-    return cutoff;
+    return options.raw_rdtsc_timestamps || (options.sleep_duration <= options.rdtsc_resync_interval);
   }
 
   /**
-   * Without raw timestamps the TSC cutoff needs the clock, which the first TSC record decoded
-   * creates: until then it stays unset, then the counter taken with the request is converted once
+   * Remembers how much each thread has queued when a flush_all request is taken
    */
-  void _convert_flush_all_cutoff(FlushAllCutoff& cutoff) const
-  {
-    if (cutoff.tsc != (std::numeric_limits<uint64_t>::max)())
-    {
-      return;
-    }
-
-    if (_options.raw_rdtsc_timestamps)
-    {
-      cutoff.tsc = cutoff.rdtsc_value;
-    }
-    else if (RdtscClock* rdtsc_clock = _rdtsc_clock.load(std::memory_order_relaxed))
-    {
-      cutoff.tsc = rdtsc_clock->time_since_epoch(cutoff.rdtsc_value);
-    }
-  }
-
-  /**
-   * A User clock's timestamps cannot be placed against the cutoff, so its events always count
-   */
-  QUILL_NODISCARD static bool _is_before_flush_all_cutoff(TransitEvent const& transit_event,
-                                                          FlushAllCutoff const& cutoff) noexcept
-  {
-    switch (transit_event.logger_base->_clock_source)
-    {
-    case ClockSourceType::Tsc:
-      return transit_event.timestamp <= cutoff.tsc;
-    case ClockSourceType::System:
-      return transit_event.timestamp <= cutoff.system;
-    case ClockSourceType::User:
-      return true;
-    }
-    return true;
-  }
-
-  /**
-   * A thread's events are queued in timestamp order: once its oldest cached event is past the
-   * cutoff, its unread events are too
-   */
-  QUILL_NODISCARD bool _is_flush_all_cutoff_written(FlushAllCutoff const& cutoff)
+  QUILL_ATTRIBUTE_COLD void _start_flush_all()
   {
     _update_active_thread_contexts_cache();
 
     for (ThreadContext* thread_context : _active_thread_contexts_cache)
     {
-      if (TransitEvent const* oldest = thread_context->_transit_event_buffer->front())
+      thread_context->_flush_all_target = _queue_bytes_written(*thread_context);
+    }
+  }
+
+  /**
+   * A thread that started after the request was taken has nothing to wait for: its target is 0, or
+   * that of an earlier request
+   */
+  QUILL_NODISCARD static bool _has_read_flush_all_target(ThreadContext const& thread_context) noexcept
+  {
+    return _has_reached(_queue_bytes_read(thread_context), thread_context._flush_all_target);
+  }
+
+  /**
+   * Reads what the queue of a thread has from before the request, and nothing after it. Records
+   * within the ordering grace period were queued before the request too
+   */
+  QUILL_ATTRIBUTE_COLD void _read_queue_for_flush_all(ThreadContext& thread_context)
+  {
+    if (!_has_read_flush_all_target(thread_context))
+    {
+      auto const [ts_now, steady_ts_now] = _grace_period_cutoffs(false);
+      size_t const max_bytes = thread_context._flush_all_target - _queue_bytes_read(thread_context);
+      bool head_deferred{false};
+
+      if (thread_context.has_unbounded_queue_type())
       {
-        if (_is_before_flush_all_cutoff(*oldest, cutoff))
-        {
-          return false;
-        }
+        _read_and_decode_frontend_queue(thread_context.get_spsc_queue_union().unbounded_spsc_queue,
+                                        &thread_context, ts_now, steady_ts_now, head_deferred, max_bytes);
       }
-      else if (thread_context->has_unbounded_queue_type()
-                 ? !thread_context->get_spsc_queue_union().unbounded_spsc_queue.empty()
-                 : !thread_context->get_spsc_queue_union().bounded_spsc_queue.empty())
+      else
       {
-        return false;
+        _read_and_decode_frontend_queue(thread_context.get_spsc_queue_union().bounded_spsc_queue,
+                                        &thread_context, ts_now, steady_ts_now, head_deferred, max_bytes);
       }
     }
 
-    return true;
+    if (!thread_context._transit_event_buffer->empty())
+    {
+      _add_thread_context_with_cached_events(thread_context);
+    }
   }
 
   /**
    * Serves flush_all(): writes every event queued before the request was taken, then flushes the
-   * sinks. Events queued later do not hold it up, so threads that keep logging cannot hold it forever
+   * sinks. Events queued later are not read, so threads that keep logging cannot hold it forever,
+   * whatever the timestamps of their events are, and the next poll writes these in their order
    */
   QUILL_ATTRIBUTE_COLD void _process_flush_all_request()
   {
     uint64_t const request = _flush_all_requested.load(std::memory_order_acquire);
-    FlushAllCutoff cutoff = _flush_all_cutoff_now();
+    _start_flush_all();
 
-    while (true)
+    // Left by an earlier poll, its context may be gone
+    _batch_drained_thread_context = nullptr;
+
+    do
     {
-      // Records within the ordering grace period were queued before the request too
-      size_t const cached_transit_events_count = _populate_transit_events_from_frontend_queues(false);
-      _convert_flush_all_cutoff(cutoff);
-      if (_is_flush_all_cutoff_written(cutoff))
+      _thread_contexts_with_cached_transit_events.clear();
+      for (ThreadContext* thread_context : _active_thread_contexts_cache)
       {
-        break;
+        _read_queue_for_flush_all(*thread_context);
       }
 
-      // A batch, as in _exit: it lists the queues again, so it reads no context that a cleanup deleted
-      _process_transit_events_batch(cached_transit_events_count, false);
-    }
+      // A thread whose cached events ran out can have older ones in its queue than the others cached
+      while (_process_lowest_timestamp_transit_event())
+      {
+        if (ThreadContext* const drained = std::exchange(_batch_drained_thread_context, nullptr))
+        {
+          _read_queue_for_flush_all(*drained);
+        }
+      }
+    } while (!std::all_of(_active_thread_contexts_cache.begin(), _active_thread_contexts_cache.end(),
+                          [](ThreadContext const* thread_context)
+                          { return _has_read_flush_all_target(*thread_context); }));
 
     _flush_and_run_active_sinks(false, std::chrono::milliseconds{0}, SinkFlushReason::Explicit);
     _flush_all_completed.store(request, std::memory_order_release);
@@ -1263,22 +1263,23 @@ private:
    * @param steady_ts_now steady-clock cutoff shared by this scan
    * @param head_deferred set to true when the reading stops at a record that waits for the grace
    * period, which is newer than ts_now
+   * @param max_bytes the most bytes of the queue to read, when that ends at the end of a message
    * @return size of the transit_event_buffer
    */
   template <typename TFrontendQueue>
-  QUILL_ATTRIBUTE_HOT size_t _read_and_decode_frontend_queue(TFrontendQueue& frontend_queue,
-                                                             ThreadContext* thread_context, uint64_t ts_now,
-                                                             uint64_t steady_ts_now, bool& head_deferred)
+  QUILL_ATTRIBUTE_HOT size_t _read_and_decode_frontend_queue(
+    TFrontendQueue& frontend_queue, ThreadContext* thread_context, uint64_t ts_now, uint64_t steady_ts_now,
+    bool& head_deferred, size_t max_bytes = (std::numeric_limits<size_t>::max)())
   {
     // Note: The producer commits only complete messages to the queue.
     // Therefore, if even a single byte is present in the queue, it signifies a full message.
-    size_t const queue_capacity = frontend_queue.capacity();
+    max_bytes = (std::min)(max_bytes, static_cast<size_t>(frontend_queue.capacity()));
     size_t total_bytes_read{0};
 
     // Reads a maximum of one full frontend queue or up to the transit events' hard limit to
     // prevent getting stuck on the same producer. The buffer size is checked before each read so
     // that a buffer already at the hard limit does not accept another event and expand past it
-    while ((total_bytes_read < queue_capacity) &&
+    while ((total_bytes_read < max_bytes) &&
            (thread_context->_transit_event_buffer->size() < _options.transit_events_hard_limit))
     {
       std::byte* read_pos;
@@ -1313,7 +1314,7 @@ private:
 
       auto const bytes_read = static_cast<size_t>(read_pos - read_begin);
       frontend_queue.finish_read(bytes_read);
-      total_bytes_read += bytes_read;
+      total_bytes_read += align_queue_record_size(bytes_read);
     }
 
     if (total_bytes_read != 0)
@@ -2040,6 +2041,20 @@ private:
     return thread_context.has_unbounded_queue_type()
       ? thread_context.get_spsc_queue_union().unbounded_spsc_queue.empty()
       : thread_context.get_spsc_queue_union().bounded_spsc_queue.empty();
+  }
+
+  /** @return whether a count that wraps around is not behind its target */
+  QUILL_NODISCARD static bool _has_reached(size_t count, size_t target) noexcept
+  {
+    return static_cast<std::ptrdiff_t>(count - target) >= 0;
+  }
+
+  /** @return the bytes that were written to the queue of the thread so far, a count that wraps */
+  QUILL_NODISCARD static size_t _queue_bytes_written(ThreadContext const& thread_context) noexcept
+  {
+    return thread_context.has_unbounded_queue_type()
+      ? thread_context.get_spsc_queue_union().unbounded_spsc_queue.bytes_written()
+      : thread_context.get_spsc_queue_union().bounded_spsc_queue.bytes_written();
   }
 
   /** @return the bytes that were read from the queue of the thread so far, a count that wraps */
@@ -3042,9 +3057,7 @@ private:
 
     for (ThreadContext* thread_context : _active_thread_contexts_cache)
     {
-      thread_context->_logger_removal_target = thread_context->has_unbounded_queue_type()
-        ? thread_context->get_spsc_queue_union().unbounded_spsc_queue.bytes_written()
-        : thread_context->get_spsc_queue_union().bounded_spsc_queue.bytes_written();
+      thread_context->_logger_removal_target = _queue_bytes_written(*thread_context);
     }
 
     _logger_removal_reads_queues = true;
@@ -3057,15 +3070,11 @@ private:
    */
   QUILL_NODISCARD QUILL_ATTRIBUTE_COLD bool _has_processed_records_before_logger_removal() noexcept
   {
-    // The counts wrap around, and a count has reached its target when it is not behind it
-    auto const has_reached = [](size_t count, size_t target)
-    { return static_cast<std::ptrdiff_t>(count - target) >= 0; };
-
     if (_logger_removal_reads_queues)
     {
       for (ThreadContext const* thread_context : _active_thread_contexts_cache)
       {
-        if (!has_reached(_queue_bytes_read(*thread_context), thread_context->_logger_removal_target))
+        if (!_has_reached(_queue_bytes_read(*thread_context), thread_context->_logger_removal_target))
         {
           return false;
         }
@@ -3082,7 +3091,7 @@ private:
 
     for (ThreadContext const* thread_context : _active_thread_contexts_cache)
     {
-      if (!has_reached(thread_context->_transit_event_buffer->popped_events(), thread_context->_logger_removal_target))
+      if (!_has_reached(thread_context->_transit_event_buffer->popped_events(), thread_context->_logger_removal_target))
       {
         return false;
       }

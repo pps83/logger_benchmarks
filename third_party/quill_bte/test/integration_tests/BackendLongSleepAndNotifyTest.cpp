@@ -82,11 +82,22 @@ TEST_CASE("backend_long_sleep_and_notify")
   std::this_thread::sleep_for(std::chrono::milliseconds{200});
   REQUIRE_LT(poll_count.load(std::memory_order_relaxed), 1000u);
 
-  // Notify the backend to wake up and process
+  // Notify the backend to wake up and process. The stop below would wake it too, so it comes only
+  // once the records are written
   Backend::notify();
+
+  auto const until = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+  size_t lines_before_stop{0};
+  while ((lines_before_stop < number_of_messages * number_of_threads) && (std::chrono::steady_clock::now() < until))
+  {
+    std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    lines_before_stop = testing::file_contents(filename).size();
+  }
 
   // Wait until the backend thread stops for test stability
   Backend::stop();
+
+  REQUIRE_EQ(lines_before_stop, number_of_messages * number_of_threads);
 
   // Read file and check
   std::vector<std::string> const file_contents = testing::file_contents(filename);

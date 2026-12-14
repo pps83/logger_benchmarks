@@ -31,6 +31,18 @@ public:
 };
 
 #if defined(__linux__) || defined(_WIN32)
+static size_t page_size()
+{
+  #if defined(__linux__)
+  return static_cast<size_t>(::sysconf(_SC_PAGESIZE));
+  #else
+  SYSTEM_INFO info{};
+  ::GetSystemInfo(&info);
+  return info.dwPageSize;
+  #endif
+}
+
+/** @param page the start of a page */
 static bool page_is_resident(std::byte* page)
 {
   #if defined(__linux__)
@@ -60,7 +72,7 @@ TEST_CASE("backend_faults_in_the_pages_of_a_queue_made_without_prefault")
   std::byte* const storage = thread_context->get_spsc_queue<FrontendOptions::queue_type>().producer_storage();
 
 #if defined(__linux__) || defined(_WIN32)
-  REQUIRE_FALSE(page_is_resident(storage + capacity - 4096u));
+  REQUIRE_FALSE(page_is_resident(storage + capacity - page_size()));
 #endif
 
   BackendOptions bo;
@@ -74,7 +86,7 @@ TEST_CASE("backend_faults_in_the_pages_of_a_queue_made_without_prefault")
 
 #if defined(__linux__) || defined(_WIN32)
   // The last page of the logical queue region, and the first page of the scratch space
-  REQUIRE(page_is_resident(storage + capacity - 4096u));
+  REQUIRE(page_is_resident(storage + capacity - page_size()));
   REQUIRE(page_is_resident(storage + capacity));
 #else
   (void)storage;

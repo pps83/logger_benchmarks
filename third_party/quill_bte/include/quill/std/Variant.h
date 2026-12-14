@@ -6,9 +6,12 @@
 
 #pragma once
 
+// IWYU pragma: always_keep
+
 #include "quill/DeferredFormatCodec.h"
 #include "quill/core/Attributes.h"
 #include "quill/core/Codec.h"
+#include "quill/core/Common.h"
 #include "quill/core/DynamicFormatArgStore.h"
 #include "quill/core/InlinedVector.h"
 #include "quill/core/QuillError.h"

@@ -6,12 +6,16 @@
 
 #pragma once
 
+// IWYU pragma: always_keep
+
 #include "quill/core/Attributes.h"
 #include "quill/core/Codec.h"
 #include "quill/core/DynamicFormatArgStore.h"
 #include "quill/core/InlinedVector.h"
 
 #include "quill/bundled/fmt/format.h"
+
+// Formats std::error_code members in user formatters
 #include "quill/bundled/fmt/std.h"
 
 #ifndef QUILL_MODULE

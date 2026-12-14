@@ -15,7 +15,6 @@
 #ifndef QUILL_MODULE
   #include <atomic>
   #include <cstddef>
-  #include <cstdint>
   #include <new>
   #include <string>
 #endif
@@ -187,6 +186,15 @@ public:
   QUILL_NODISCARD size_t producer_capacity() const noexcept
   {
     return _producer->bounded_queue.capacity();
+  }
+
+  /**
+   * Sets the capacity the queue may grow to, the limit of the thread that writes it from now on
+   * @note: producer only
+   */
+  void set_max_capacity(size_t max_capacity) noexcept
+  {
+    _max_capacity = next_power_of_two(max_capacity);
   }
 
   /**

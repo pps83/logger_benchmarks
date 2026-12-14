@@ -8,13 +8,14 @@
 
 #include "quill/bundled/fmt/format.h"
 #include "quill/core/Attributes.h"
-#include "quill/core/Codec.h"
+#include "quill/core/Codec.h" // IWYU pragma: export
 #include "quill/core/DynamicFormatArgStore.h"
 #include "quill/core/InlinedVector.h"
 
 #ifndef QUILL_MODULE
   #include <cstddef>
   #include <cstdint>
+  #include <string>
   #include <string_view>
   #include <type_traits>
 #endif

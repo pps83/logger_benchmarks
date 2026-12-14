@@ -10,19 +10,24 @@
 #include "quill/Frontend.h"
 #include "quill/core/Attributes.h"
 #include "quill/core/ChronoTimeUtils.h"
+#include "quill/core/ClockSource.h" // IWYU pragma: export
 #include "quill/core/Filesystem.h"
-#include "quill/core/FrontendOptions.h"
+#include "quill/core/FrontendOptions.h" // IWYU pragma: export
 #include "quill/core/QuillError.h"
 #include "quill/sinks/FileSink.h"
 #include "quill/sinks/RotatingFileSink.h"
+#include "quill/sinks/RotatingSink.h" // IWYU pragma: export
 #include "quill/sinks/Sink.h"
+#include "quill/sinks/StreamSink.h"
 
 #ifndef QUILL_MODULE
   #include <cstddef>
   #include <cstdint>
   #include <cstdio>
   #include <cstring>
+  #include <filesystem>
   #include <fstream>
+  #include <ios>
   #include <memory>
   #include <string>
   #include <string_view>
@@ -239,7 +244,7 @@ public:
    * hardware timestamp of the network card. At most max_timestamp_ns
    *
    * @throws QuillError if the size or the timestamp cannot be written to a pcap file
-   * @return true if the packet is written to the queue, false if it is dropped
+   * @return true if the packet is written to the queue, false if the logger is muted or the packet is dropped
    */
   QUILL_ATTRIBUTE_HOT bool write_packet(void const* packet, size_t size, uint64_t timestamp_ns)
   {
@@ -258,7 +263,7 @@ public:
    * max_timestamp_ns
    *
    * @throws QuillError if the sizes or the timestamp cannot be written to a pcap file
-   * @return true if the packet is written to the queue, false if it is dropped
+   * @return true if the packet is written to the queue, false if the logger is muted or the packet is dropped
    */
   QUILL_ATTRIBUTE_HOT bool write_packet(void const* packet, size_t captured_size,
                                         size_t original_size, uint64_t timestamp_ns)
@@ -283,12 +288,20 @@ public:
    * Writes a packet of which every byte was captured, with the time of the system clock as its
    * timestamp.
    *
-   * @return true if the packet is written to the queue, false if it is dropped
+   * @return true if the packet is written to the queue, false if the logger is muted or the packet is dropped
    */
   QUILL_ATTRIBUTE_HOT bool write_packet(void const* packet, size_t size)
   {
     return write_packet(packet, size, size, detail::get_system_time_ns());
   }
+
+  /**
+   * Sets this writer's logger level to None, so that write_packet() returns false. Thread-safe
+   * with concurrent write_packet() calls. Packets that already passed the level check may finish.
+   * Queued packets are still delivered.
+   * @throws QuillError if the writer is closed or FrontendOptions::check_runtime_log_level is false.
+   */
+  void disable() { _writer.disable(); }
 
   /**
    * @brief Removes the logger of this writer synchronously. The file is closed before this

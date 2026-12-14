@@ -8,10 +8,16 @@
 
 #include "quill/Backend.h"
 #include "quill/Frontend.h"
-#include "quill/Logger.h"
+#include "quill/Logger.h" // IWYU pragma: export
 #include "quill/backend/BackendOptions.h"
+#include "quill/backend/SignalHandler.h" // IWYU pragma: export
+#include "quill/core/Attributes.h"
+#include "quill/core/FrontendOptions.h"
+#include "quill/core/LoggerBase.h"
+#include "quill/core/PatternFormatterOptions.h"
 #include "quill/sinks/ConsoleSink.h"
 #include "quill/sinks/FileSink.h"
+#include "quill/sinks/Sink.h"
 
 #ifndef QUILL_MODULE
   #include <memory>

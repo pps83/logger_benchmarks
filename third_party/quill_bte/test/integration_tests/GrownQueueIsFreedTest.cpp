@@ -17,23 +17,23 @@
 
 using namespace quill;
 
+static std::atomic<bool> queue_grew{false};
+
 /**
- * Slow on its first write, so a burst fills the frontend queue and makes it grow
+ * Waits in its first write until the thread that logs saw its queue grow, which nothing empties meanwhile
  */
-class SlowStartSink : public Sink
+class HeldSink : public Sink
 {
 public:
   void write_log(LogRecord const&) override
   {
-    if (!started.exchange(true))
+    while (!queue_grew.load())
     {
-      std::this_thread::sleep_for(std::chrono::milliseconds{50});
+      std::this_thread::yield();
     }
   }
 
   void flush_sink(SinkFlushReason) override {}
-
-  std::atomic<bool> started{false};
 };
 
 /***/
@@ -46,11 +46,17 @@ size_t queue_capacity()
 /***/
 void log_burst(Logger* logger, size_t* capacity)
 {
-  for (size_t i = 0; i < 100000; ++i)
+  LOG_INFO(logger, "burst message");
+  size_t const initial_capacity = queue_capacity();
+
+  // Before the queue could reach its limit, where the thread would wait for the held sink
+  size_t const max_messages = FrontendOptions::unbounded_queue_max_capacity / 64;
+  for (size_t i = 0; (i < max_messages) && (queue_capacity() == initial_capacity); ++i)
   {
     LOG_INFO(logger, "burst message number {}", i);
   }
   *capacity = queue_capacity();
+  queue_grew.store(true);
 }
 
 /***/
@@ -67,7 +73,7 @@ TEST_CASE("grown_queue_is_freed_instead_of_pooled")
   bo.error_notifier = [](std::string const&) {};
   Backend::start(bo);
 
-  auto sink = Frontend::create_or_get_sink<SlowStartSink>("sink");
+  auto sink = Frontend::create_or_get_sink<HeldSink>("sink");
   Logger* logger = Frontend::create_or_get_logger("logger", std::move(sink));
   size_t const initial_capacity = detail::next_power_of_two(FrontendOptions::initial_queue_capacity);
 

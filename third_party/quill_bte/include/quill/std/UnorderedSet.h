@@ -6,6 +6,8 @@
 
 #pragma once
 
+// IWYU pragma: always_keep
+
 #include "quill/core/Attributes.h"
 #include "quill/core/Codec.h"
 #include "quill/core/DynamicFormatArgStore.h"
@@ -20,7 +22,6 @@
   #include <memory>
   #include <type_traits>
   #include <unordered_set>
-  #include <utility>
   #include <vector>
 #endif
 

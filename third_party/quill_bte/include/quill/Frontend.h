@@ -6,22 +6,30 @@
 
 #pragma once
 
-#include "quill/Logger.h"
-#include "quill/UserClockSource.h"
+#include "quill/Logger.h" // IWYU pragma: export
 #include "quill/core/Attributes.h"
-#include "quill/core/Common.h"
-#include "quill/core/FrontendOptions.h"
+#include "quill/core/ClockSource.h"     // IWYU pragma: export
+#include "quill/core/Common.h"          // IWYU pragma: export
+#include "quill/core/Filesystem.h"      // IWYU pragma: export
+#include "quill/core/FrontendOptions.h" // IWYU pragma: export
+#include "quill/core/LogLevel.h"
+#include "quill/core/LoggerBase.h"
 #include "quill/core/LoggerManager.h"
+#include "quill/core/MacroMetadata.h"
+#include "quill/core/Metric.h" // IWYU pragma: export
 #include "quill/core/MetricManager.h"
-#include "quill/core/PatternFormatterOptions.h"
-#include "quill/core/QuillError.h"
+#include "quill/core/PatternFormatterOptions.h" // IWYU pragma: export
+#include "quill/core/QuillError.h"              // IWYU pragma: export
 #include "quill/core/SinkManager.h"
 #include "quill/core/ThreadContextManager.h"
-#include "quill/sinks/Sink.h"
+#include "quill/core/ThreadPrimitives.h"
+#include "quill/sinks/Sink.h" // IWYU pragma: export
 
 #ifndef QUILL_MODULE
   #include <atomic>
   #include <cstddef>
+  #include <cstdint>
+  #include <filesystem>
   #include <initializer_list>
   #include <memory>
   #include <string>
@@ -493,6 +501,9 @@ public:
    * marked for removal and the function returns without waiting. A backend started later removes
    * it; until then, creating a logger with its name throws. A call that has queued its request, or
    * waits for space in a full blocking queue, when the backend stops keeps waiting for a backend.
+   * @note A thread that logged before and exits can no longer log once its thread context is
+   * released: called from a thread_local destructor after that, the function returns without
+   * waiting too, and the running backend removes the logger.
    * @note This function must not be called from backend-thread callbacks because it waits for the backend worker.
    * @note The logger is removed eventually, also while other threads keep logging through other
    * loggers, as long as the timestamps of their records advance: the backend removes it when it
@@ -523,10 +534,10 @@ public:
     std::atomic<bool> logger_removal_complete{false};
     std::atomic<bool>* logger_removal_complete_ptr = &logger_removal_complete;
 
-    if (QUILL_UNLIKELY(!detail::LoggerBase::is_backend_running()))
+    if (QUILL_UNLIKELY(!detail::LoggerBase::is_backend_running() || detail::FrontendThreadState::released))
     {
-      // No backend would process the request: mark the logger as remove_logger() does, and a
-      // backend started later removes it
+      // No backend would process the request, or this thread cannot queue it: mark the logger as
+      // remove_logger() does, and the backend, or one started later, removes it
       detail::LoggerManager::instance().remove_logger(logger);
       return;
     }
@@ -588,6 +599,9 @@ public:
    * @brief Retrieves all registered valid loggers.
    * @note If `remove_logger()` is called from this or another thread, the return value
    *       of this function will become invalid.
+   * @note The loggers that CsvWriter, BinaryWriter and PcapWriter create for their records are
+   *       included. Their names start with `__csv__` or `__binary__`: do not log text to them, and
+   *       skip them when setting the level of every logger.
    * @return A vector containing all registered loggers.
    */
   QUILL_NODISCARD static std::vector<logger_t*> get_all_loggers()
@@ -608,7 +622,10 @@ public:
    * Returns the first valid logger that is found. This is useful when you do not want to use the
    * std::vector<logger_t*> return value of get_all_loggers.
    *
-   * @return A pointer to the first valid logger, or nullptr if no valid logger is found.
+   * It is a logger for log statements: the loggers that CsvWriter, BinaryWriter and PcapWriter
+   * create for their records, whose names start with "__csv__" or "__binary__", are never returned.
+   *
+   * @return A pointer to the first valid logger, or nullptr if no such logger is found.
    * @throws QuillError if the logger was created with other FrontendOptions
    */
   QUILL_NODISCARD static logger_t* get_valid_logger()
