@@ -34,5 +34,6 @@ int64_t randRange_r(rand_t& state, int64_t min, int64_t max); // random number i
 
 uint32_t rand32(); // uses the global state, the calling thread's own by default
 uint64_t rand64(); // uses the global state, the calling thread's own by default
-void srand64(uint64_t seed); // seed the global state to reproduce random sequences. If seed is 0, std::random_device will be used for seeding
+// Seeds the global state, by default only the calling thread's, to reproduce random sequences; 0 takes a random seed
+void srand64(uint64_t seed);
 int64_t randRange(int64_t min, int64_t max); // random number in [min, max] range, uses the global state

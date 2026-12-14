@@ -101,9 +101,11 @@ enum class LogTransition
     SyncLogOpen,    // under the log's lock, before the log file's first open
     SyncLogLocking, // POSIX, a log file opened and not yet locked
     AsyncStart,     // on the LOG that claimed the start, before anything of it
+    AsyncStartWait, // on a thread that flushes, which waits for the logger thread's first read
     AsyncPublished, // LOG sees the logger running
     AsyncRunning,   // on the logger thread, as Quill's backend is about to run there
     AsyncFirstRead, // on the logger thread, before its first read of the queues
+    AsyncQueueEnd,  // on the logger thread, an ended thread's queue is read to its end and about to be removed
     AsyncEnd,       // the async logger's end, before anything ended
     AsyncDetached,  // the exiting thread's queue ended; the other threads' LOGs still queue
     AsyncEnded,     // the logger thread stopped, with every queued line and count written

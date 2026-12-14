@@ -37,7 +37,7 @@ inline int previousMonthDate(int date)
 int dayOfWeek(int year, int month, int day); // 1 <= month <= 12
 int dayOfWeek(int date);
 
-// check if date was a holiday, e.g. market was closed. https://www.nyse.com/markets/hours-calendars (date must be from 2004)
+// check if date was a holiday, e.g. market was closed. https://www.nyse.com/markets/hours-calendars (date must be from 20031001)
 bool isDayOff(int date);
 
 // Check if a date is tradable, e.g. was a regular week day. It might still be a holiday, e.g. isDayOff(date) might be true

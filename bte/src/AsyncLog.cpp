@@ -192,7 +192,7 @@ static long long msSince(uint64_t counter)
 
 // A crash waits for the queued lines as long as this keeps moving
 static constinit std::atomic<uint64_t> gLinesWritten {0};
-// A crash flush's request for the pending counts, and the last request the logger thread served
+// A flush's request for the pending counts, and the last request the logger thread served
 static constinit std::atomic<uint64_t> gCountsWanted {0};
 static constinit std::atomic<uint64_t> gCountsWritten {0};
 
@@ -407,13 +407,6 @@ struct ThreadExit
 static Queue& queueOf(quill::detail::ThreadContext* context)
 {
     return context->get_spsc_queue<QueueOptions::queue_type>();
-}
-
-// The thread's last record ends where its next one starts (one as big as the ring wraps to 0)
-static size_t recordSize(const logdetail::Writer& writer, const unsigned char* record)
-{
-    const size_t size = ((writer.position & writer.mask) - static_cast<size_t>(record - writer.storage)) & writer.mask;
-    return size != 0 ? size : writer.mask + 1;
 }
 
 // Quill's producer state is used only between handOver and takeOver: for room in a new node, or for a pooled context
@@ -810,6 +803,7 @@ static void endQueueReader(quill::detail::ThreadContext& context)
         }
     }
     delete reader;
+    logTransition(LogTransition::AsyncQueueEnd);
 }
 
 // A count no next line writes: after the quiet delay since its last repeat, or the maximum delay since it was seen
@@ -817,7 +811,7 @@ static void writeIdleRepeats()
 {
     static long long lastCheck = 0;
     const long long now = timeTicks();
-    // A crash flush wants every count now, as long as its line is written
+    // A flush wants every count now, as long as its line is written
     const uint64_t countsWanted = gCountsWanted.load(std::memory_order_acquire);
     const bool forced = countsWanted != gCountsWritten.load(std::memory_order_relaxed);
     if (!forced && ticksToMs(now - lastCheck) < kRepeatCheckMs)
@@ -884,6 +878,8 @@ static void waitForQueuedLines()
 // From the start's claim on; false after a second, as when this thread holds the loader lock the logger thread needs
 static bool waitForFirstRead()
 {
+    if (!gLoggerReading.load(std::memory_order_acquire))
+        logTransition(LogTransition::AsyncStartWait);
     const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
     while (!gLoggerReading.load(std::memory_order_acquire))
     {
@@ -975,14 +971,15 @@ static void writeQueuedLinesFirst()
     }
 }
 
-// The timestamp and the count aside, an equal record repeats the last one; the tag first, as kNoRecord has no more
+// The timestamp and the count aside, an equal record repeats the last one; the tag first, as kNoRecord has no more. A
+// last record with the tag of one built as this one is was placed as this one will be, so builtSize is its size.
 static bool repeatsLast(const logdetail::Writer& writer, const unsigned char* last, const unsigned char* record,
                         size_t size)
 {
     constexpr size_t kTag = sizeof(uint64_t);
     constexpr size_t kArgs = logdetail::kRecordHeader;
     return memcmp(last + kTag, record + kTag, sizeof(uint64_t)) == 0 &&
-           recordSize(writer, last) == logdetail::ringSize(size) &&
+           writer.builtSize == logdetail::ringSize(size) &&
            memcmp(last + kArgs, record + kArgs, size - kArgs) == 0;
 }
 
@@ -997,6 +994,7 @@ FIRST_LOG_CODE void logdetail::placeBuilt(unsigned char* at, size_t size)
 {
     Writer& writer = *tWriter;
     writer.last.store(at, std::memory_order_relaxed);
+    writer.builtSize = ringSize(size);
     unsigned char* const end = at + ringSize(size);
     const bool inFastRoom = at == writer.next && end <= writer.safeEnd.load(std::memory_order_relaxed);
     publish(writer, size);
@@ -1046,6 +1044,7 @@ void logdetail::placeAtNext(unsigned char* at, size_t size)
         addRepeat(last, timestamp());
         return;
     }
+    writer.builtSize = ringSize(size);
     unsigned char* const end = at + ringSize(size);
     if (end > writer.safeEnd.load(std::memory_order_relaxed))
     {

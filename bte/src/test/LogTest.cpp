@@ -143,25 +143,6 @@ protected:
         return count(text, line + "\n") - count(text, ": " + line + "\n") + repeatsOf(text, line);
     }
 
-    // The time of day in ms of the first line holding `part`; a failure if none does
-    static long long msOfLine(std::string_view text, std::string_view part)
-    {
-        const size_t at = text.find(part);
-        if (at != std::string_view::npos)
-        {
-            const size_t newline = text.rfind('\n', at);
-            const std::string time(text.substr(newline == std::string_view::npos ? 11 : newline + 12, 12));
-            int hours = 0;
-            int minutes = 0;
-            int seconds = 0;
-            int ms = 0;
-            if (sscanf(time.c_str(), "%d:%d:%d.%d", &hours, &minutes, &seconds, &ms) == 4)
-                return ((hours * 60 + minutes) * 60 + seconds) * 1000LL + ms;
-        }
-        ADD_FAILURE() << "no line with a time holds \"" << part << '"';
-        return 0;
-    }
-
     std::string logFile;
     std::string givenLogFile; // the LOG_FILE the test program was given, back after each test
 };
@@ -498,6 +479,45 @@ struct EndsThreadAtExit
     }
 };
 
+// The printed time of the line that text[at] is in, in ms since 1970; -1 for a line without one
+static long long msOfLine(const std::string& text, size_t at)
+{
+    const size_t lineStart = at == std::string::npos ? at : text.rfind('\n', at) + 1;
+    tm printed {};
+    int ms = 0;
+    if (lineStart == std::string::npos
+        || sscanf(text.c_str() + lineStart, "%d-%d-%d %d:%d:%d.%d", &printed.tm_year, &printed.tm_mon, &printed.tm_mday,
+                  &printed.tm_hour, &printed.tm_min, &printed.tm_sec, &ms) != 7)
+    {
+        return -1;
+    }
+    printed.tm_year -= 1900;
+    printed.tm_mon -= 1;
+    printed.tm_isdst = -1;
+    return static_cast<long long>(mktime(&printed)) * 1000 + ms;
+}
+
+// The printed time of the line at `at` lies between the clock's times that the first line "between ..." tells
+static void expectBetweenTheLoggedTimes(const std::string& text, size_t at)
+{
+    const size_t between = text.find("between ");
+    ASSERT_NE(at, std::string::npos) << text;
+    ASSERT_NE(between, std::string::npos) << text;
+    long long before = 0, after = 0;
+    ASSERT_EQ(sscanf(text.c_str() + between, "between %lld and %lld ms", &before, &after), 2);
+    const long long printed = msOfLine(text, at);
+    EXPECT_GE(printed, before - 2);
+    EXPECT_LE(printed, after + 2);
+}
+
+// Until the clock shows a later time than a line logged now has
+static void passAFewMs()
+{
+    const long long until = ticksToMs(timeTicks()) + 20;
+    while (ticksToMs(timeTicks()) < until)
+        std::this_thread::yield();
+}
+
 static void logRepeats(int thread)
 {
     for (int i = 0; i < 1000; ++i)
@@ -525,33 +545,48 @@ TEST_F(LogTest, RepeatCountHasTheLastRepeatsTime)
 {
     EXPECT_EXIT(
     {
-        for (int i = 0; i < 3; ++i)
-            LOG("timed repeat");
-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
-        LOG("after the pause");
+        setRepeatCountDelays(60 * 1000, 60 * 1000);
+        LOG("timed repeat");
+        LOG("timed repeat");
+        const long long before = ticksToMs(timeTicks());
+        LOG("timed repeat");
+        const long long after = ticksToMs(timeTicks());
+        passAFewMs();
+        LOG("between %lld and %lld ms", before, after);
         exit(0);
     },
     testing::ExitedWithCode(0), "");
     const std::string text = logged();
-    EXPECT_GE(msOfLine(text, "after the pause") - msOfLine(text, "repeated 2 times: timed repeat"), 200);
+    expectBetweenTheLoggedTimes(text, text.find("repeated 2 times: timed repeat"));
 }
 
 // The count the logger thread writes after the quiet delay has the time of the last repeat, not of its writing
 TEST_F(LogTest, IdleRepeatCountHasTheLastRepeatsTime)
 {
+    // A count of one is the line itself
     EXPECT_EXIT(
     {
-        setRepeatCountDelays(300, kRepeatCountMaxMs);
-        for (int i = 0; i < 3; ++i)
-            LOG("timed repeat");
-        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
-        LOG("after the pause");
+        setRepeatCountDelays(200, kRepeatCountMaxMs);
+        LOG("timed repeat");
+        const long long before = ticksToMs(timeTicks());
+        LOG("timed repeat");
+        const long long after = ticksToMs(timeTicks());
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        std::string content;
+        while (count(content, "timed repeat") < 2 && std::chrono::steady_clock::now() < until)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            readTestFile(getenv("LOG_FILE"), content);
+        }
+        if (count(content, "timed repeat") < 2) // the next line would write the count in its place
+            _Exit(1);
+        LOG("between %lld and %lld ms", before, after);
         exit(0);
     },
     testing::ExitedWithCode(0), "");
     const std::string text = logged();
-    EXPECT_LT(text.find("repeated 2 times: timed repeat"), text.find("after the pause"));
-    EXPECT_GE(msOfLine(text, "after the pause") - msOfLine(text, "repeated 2 times: timed repeat"), 800);
+    ASSERT_LT(text.rfind("timed repeat"), text.find("between "));
+    expectBetweenTheLoggedTimes(text, text.rfind("timed repeat"));
 }
 
 // A synchronous LLOG's count has the time of its last repeat too
@@ -559,15 +594,26 @@ TEST_F(LogTest, SyncRepeatCountHasTheLastRepeatsTime)
 {
     EXPECT_EXIT(
     {
-        for (int i = 0; i < 3; ++i)
-            LLOG("timed repeat");
-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
-        LLOG("after the pause");
+        setRepeatCountDelays(60 * 1000, 60 * 1000);
+        LLOG("timed repeat");
+        LLOG("timed repeat");
+        const long long before = ticksToMs(timeTicks());
+        LLOG("timed repeat");
+        const long long after = ticksToMs(timeTicks());
+        passAFewMs();
+        LLOG("between %lld and %lld ms", before, after);
         exit(0);
     },
     testing::ExitedWithCode(0), "");
     const std::string text = logged();
-    EXPECT_GE(msOfLine(text, "after the pause") - msOfLine(text, "repeated 2 times: timed repeat"), 200);
+    expectBetweenTheLoggedTimes(text, text.find("repeated 2 times: timed repeat"));
+}
+
+// A line on each side of midnight
+TEST(LogTimeTest, LinesAcrossMidnightAreMsApart)
+{
+    const std::string text = "2026-03-01 23:59:59.990     1 main  first\n2026-03-02 00:00:00.010     1 main  second\n";
+    EXPECT_EQ(msOfLine(text, text.find("second")) - msOfLine(text, text.find("first")), 20);
 }
 
 // Only a thread's first LOG may call into the logger's .cpp files: in x, x, x, y neither the repeats nor y do
@@ -653,43 +699,12 @@ TEST_F(LogTest, BurstLosesNoLines)
     EXPECT_EQ(count(text, "burst line 99999\n"), 1u);
 }
 
-// Seconds since 1970 of a broken-down time read as UTC
-static long long utcSeconds(int year, int month, int day, int hour, int minute, int second)
-{
-    const long long days = std::chrono::sys_days{std::chrono::year{year} / month / day}.time_since_epoch().count();
-    return days * 86400LL + hour * 3600LL + minute * 60LL + second;
-}
-
 static void logTimedLine()
 {
     const long long before = ticksToMs(timeTicks());
     LOG("timed line");
     const long long after = ticksToMs(timeTicks());
-    LOG("timed between %lld and %lld ms", before, after);
-}
-
-// The printed time of "timed line" lies between the wall clock read before and after it
-static void expectTimedLineOnTheWallClock(const std::string& text)
-{
-    const size_t timed = text.find("timed line");
-    const size_t between = text.find("timed between ");
-    ASSERT_NE(timed, std::string::npos);
-    ASSERT_NE(between, std::string::npos);
-    long long before = 0, after = 0;
-    ASSERT_EQ(sscanf(text.c_str() + between, "timed between %lld and %lld ms", &before, &after), 2);
-    const size_t lineStart = text.rfind('\n', timed) + 1;
-    int year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0, ms = 0;
-    ASSERT_EQ(sscanf(text.c_str() + lineStart, "%d-%d-%d %d:%d:%d.%d", &year, &month, &day, &hour, &minute, &second,
-                     &ms), 7);
-    const time_t now = time(nullptr);
-    tm local {};
-    localtime_r(&now, &local);
-    const long long localOffset = utcSeconds(local.tm_year + 1900, local.tm_mon + 1, local.tm_mday, local.tm_hour,
-                                             local.tm_min, local.tm_sec) - static_cast<long long>(now);
-    const long long printedSeconds = utcSeconds(year, month, day, hour, minute, second);
-    const long long printed = (printedSeconds - localOffset) * 1000 + ms;
-    EXPECT_GE(printed, before - 2);
-    EXPECT_LE(printed, after + 2);
+    LOG("between %lld and %lld ms", before, after);
 }
 
 TEST_F(LogTest, LinesStartWithLocalTime)
@@ -701,7 +716,8 @@ TEST_F(LogTest, LinesStartWithLocalTime)
         exit(0);
     },
     testing::ExitedWithCode(0), "");
-    expectTimedLineOnTheWallClock(logged());
+    const std::string text = logged();
+    expectBetweenTheLoggedTimes(text, text.find("timed line"));
 }
 
 // A wrong counter rate drifts further from the wall clock with time, so this line is logged 300 ms after the first
@@ -715,7 +731,8 @@ TEST_F(LogTest, ALineLoggedLaterIsStillOnTheWallClock)
         exit(0);
     },
     testing::ExitedWithCode(0), "");
-    expectTimedLineOnTheWallClock(logged());
+    const std::string text = logged();
+    expectBetweenTheLoggedTimes(text, text.find("timed line"));
 }
 
 // The prefix as printf and a date conversion of the line's own time write it
@@ -1740,19 +1757,30 @@ static void growQueueThenWait()
         std::this_thread::yield();
 }
 
+static std::atomic<bool> gQueueRemoved {false};
+
+static void noteQueueEnd(LogTransition transition)
+{
+    if (transition == LogTransition::AsyncQueueEnd)
+        gQueueRemoved.store(true);
+}
+
 // A throw flushes twice: a thread ending between the two leaves no queue listed that Quill freed (ASan sees it)
 TEST_F(LogTest, ThreadEndingBetweenTwoCrashFlushes)
 {
     EXPECT_EXIT(
     {
         setLogQueueCapacity(2 * 1024, 16 * 1024);
+        setLogTransitionHook(noteQueueEnd);
         std::thread thread(growQueueThenWait);
         while (gStep.load() != 1)
             std::this_thread::yield();
         flushAsyncLogForCrash();
         gStep.store(2);
         thread.join();
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        while (!gQueueRemoved.load())
+            std::this_thread::yield();
+        LOG(); // the logger thread has finished the pass that removed the queue
         flushAsyncLogForCrash();
         exit(0);
     },
@@ -1864,6 +1892,7 @@ TEST_F(LogTest, LineTooBigForTheQueueWhileTheLoggerStarts)
 
 static std::atomic<bool> gMarkerQueued {false};
 static std::atomic<bool> gMarkerWritten {false};
+static std::atomic<bool> gFlushWaits {false};
 static std::atomic<int> gFlushSawMarker {-1};
 static std::thread gMarkerThread;
 static std::thread gFlushThread;
@@ -1889,17 +1918,18 @@ static void flushFromAnotherThread()
     gFlushSawMarker.store(gMarkerWritten.load() ? 1 : 0);
 }
 
-// One thread queues a line and another flushes while the starting LOG is held; a flush returning early returns in 50 ms
+// One thread queues a line and another flushes while the starting LOG is held, until the flush waits or has returned
 static void flushWhileStarting(LogTransition transition)
 {
+    if (transition == LogTransition::AsyncStartWait)
+        gFlushWaits.store(true);
     if (transition != LogTransition::AsyncStart)
         return;
     gMarkerThread = std::thread(queueMarker);
     while (!gMarkerQueued.load())
         std::this_thread::yield();
     gFlushThread = std::thread(flushFromAnotherThread);
-    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
-    while (gFlushSawMarker.load() < 0 && std::chrono::steady_clock::now() < until)
+    while (gFlushSawMarker.load() < 0 && !gFlushWaits.load())
         std::this_thread::yield();
 }
 
@@ -1997,12 +2027,16 @@ TEST_F(LogTest, ThreadsEndingBeforeTheLoggerReadsLoseNoLines)
 }
 
 static std::atomic<bool> gHoldLoggerStart {false};
+static std::atomic<bool> gLoggerHeld {false};
 
 // Before Quill's backend lists the threads' queues for the first time
 static void holdLoggerStart(LogTransition transition)
 {
     while (transition == LogTransition::AsyncRunning && gHoldLoggerStart.load())
+    {
+        gLoggerHeld.store(true);
         std::this_thread::yield();
+    }
 }
 
 // Each line twice: its record's count of one, written as the line itself
@@ -2706,7 +2740,9 @@ TEST_F(LogTest, StartLineHasTheFirstLinesTime)
         gHoldLoggerStart.store(true);
         setLogTransitionHook(holdLoggerStart);
         LOG("queued before the file opens");
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        while (!gLoggerHeld.load())
+            std::this_thread::yield();
+        passAFewMs();
         gHoldLoggerStart.store(false);
         LOG();
         exit(0);
@@ -3554,6 +3590,36 @@ TEST_F(LogLinesTest, FmtArgsWriteWhatLogWrites)
                                              "fmt true ISLAND 1.25 -3", "no placeholders", "printf 100% price moved",
                                              "counter 4"};
     EXPECT_EQ(linesOf(logThroughFmtArgs), expected);
+}
+
+// Each line three times, every second one longer, from one vLOG statement, while the queue grows over several blocks
+static void logRepeatedVlogsOverSeveralQueueBlocks()
+{
+    for (int i = 0; i < 100; ++i)
+    {
+        const std::string text(i % 2 == 0 ? 5 : 60, 'v');
+        for (int repeat = 0; repeat < 3; ++repeat)
+            fmtLog(0, "grown vlog {} {}", i, text);
+    }
+    gHoldLoggerStart.store(false);
+    LOG();
+}
+
+// A repeat is recognized also when the line it repeats is the last one in the block before
+TEST_F(LogTest, VlogRepeatsAreCountedWhileTheQueueGrows)
+{
+    EXPECT_EXIT(
+    {
+        static_cast<void>(freopen(kNullDevice, "w", stdout)); // keeps the thread's lines out of the test's console
+        setLogQueueCapacity(2 * 1024, 64 * 1024);
+        setRepeatCountDelays(60 * 1000, 60 * 1000);
+        gHoldLoggerStart.store(true);
+        setLogTransitionHook(holdLoggerStart);
+        std::thread(logRepeatedVlogsOverSeveralQueueBlocks).join();
+        exit(0);
+    },
+    testing::ExitedWithCode(0), "");
+    EXPECT_EQ(count(logged(), "repeated 2 times: grown vlog "), 100u);
 }
 
 // The caller's text is gone before the logger thread formats the line: the record must hold a copy

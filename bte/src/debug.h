@@ -13,6 +13,7 @@ struct LeakFinderState
     size_t leaks_bytes;
     size_t tracked_count;
     size_t tracked_bytes;
+    size_t missed_count;
 };
 using MemorySnapshot = int64_t;
 static constexpr MemorySnapshot kNoSnapshot = 0;

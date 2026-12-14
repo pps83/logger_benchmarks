@@ -243,8 +243,10 @@ static bool asideName(const char* name, const char* firstBytes, size_t length, t
     {
         tm local {};
         localtime_r(&written, &local);
-        snprintf(stamp, sizeof(stamp), "%04d%02d%02d-%02d%02d%02d", local.tm_year + 1900, local.tm_mon + 1, local.tm_mday,
-                 local.tm_hour, local.tm_min, local.tm_sec);
+        const int stampLength = snprintf(stamp, sizeof(stamp), "%04d%02d%02d-%02d%02d%02d", local.tm_year + 1900,
+                                         local.tm_mon + 1, local.tm_mday, local.tm_hour, local.tm_min, local.tm_sec);
+        if (stampLength >= static_cast<int>(sizeof(stamp)))
+            return false;
     }
     return nameBeside(name, stamp, out, size);
 }

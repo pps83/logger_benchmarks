@@ -759,6 +759,7 @@ struct Writer
     std::atomic<size_t> limit; // the logger's end sets it from another thread
     std::atomic<size_t>* published;
     std::atomic<unsigned char*> last {kNoRecord}; // for the repeat check; the logger's end sets it to kNoRecord
+    size_t builtSize {0}; // the ring size of the last record that was built before its place was known, as vLOG's are
 };
 
 // What a thread's tWriter points at until its first LOG; it never has room
@@ -779,46 +780,58 @@ FORCEINLINE uint64_t* repeatTimeOf(const unsigned char* record)
     return reinterpret_cast<uint64_t*>(const_cast<unsigned char*>(record) + 3 * sizeof(uint64_t));
 }
 
+// The count and the time are read and written only by the two functions below once the record is queued: its thread and
+// the logger thread both use them. MSVC makes atomic_ref's store three instructions. On x64 it documents a volatile
+// read as acquire and a volatile write as release, unless /volatile:iso is given, and makes each one instruction.
+#if defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64) && !defined(_ISO_VOLATILE)
+#define LOG_VOLATILE_IS_ATOMIC 1
+#else
+#define LOG_VOLATILE_IS_ATOMIC 0
+#endif
+
+FORCEINLINE uint64_t loadShared(uint64_t* value, [[maybe_unused]] std::memory_order order)
+{
+#if LOG_VOLATILE_IS_ATOMIC
+    return *static_cast<volatile uint64_t*>(value);
+#elif defined(__cpp_lib_atomic_ref)
+    return std::atomic_ref<uint64_t>(*value).load(order);
+#else
+    return __atomic_load_n(value, static_cast<int>(order));
+#endif
+}
+
+FORCEINLINE void storeShared(uint64_t* value, uint64_t stored, [[maybe_unused]] std::memory_order order)
+{
+#if LOG_VOLATILE_IS_ATOMIC
+    *static_cast<volatile uint64_t*>(value) = stored;
+#elif defined(__cpp_lib_atomic_ref)
+    std::atomic_ref<uint64_t>(*value).store(stored, order);
+#else
+    __atomic_store_n(value, stored, static_cast<int>(order));
+#endif
+}
+
 // Acquired: a count read covers the time its last repeat stored
 FORCEINLINE uint64_t repeatCount(const unsigned char* record)
 {
     // Without the repeat check nothing writes the count
     if constexpr (!kLogRepeatCheck)
         return 0;
-#ifdef __cpp_lib_atomic_ref
-    return std::atomic_ref<uint64_t>(*repeatCountOf(record)).load(std::memory_order_acquire);
-#else
-    return __atomic_load_n(repeatCountOf(record), __ATOMIC_ACQUIRE);
-#endif
+    return loadShared(repeatCountOf(record), std::memory_order_acquire);
 }
 
 // The counter's value at the last repeat counted when repeatCount read the count, or at a later one
 FORCEINLINE uint64_t repeatTime(const unsigned char* record)
 {
-#ifdef __cpp_lib_atomic_ref
-    return std::atomic_ref<uint64_t>(*repeatTimeOf(record)).load(std::memory_order_relaxed);
-#else
-    return __atomic_load_n(repeatTimeOf(record), __ATOMIC_RELAXED);
-#endif
+    return loadShared(repeatTimeOf(record), std::memory_order_relaxed);
 }
 
 // The time first, then the count with a release store, so that a reader of the count finds the time of its repeat
 FORCEINLINE void addRepeat(unsigned char* record, uint64_t time)
 {
-#if defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64)
-    // MSVC makes atomic_ref's load and store three instructions; x64 writes the aligned words whole and in order
-    *repeatTimeOf(record) = time;
-    std::atomic_signal_fence(std::memory_order_release);
-    ++*repeatCountOf(record);
-#elif defined(__cpp_lib_atomic_ref)
-    std::atomic_ref<uint64_t>(*repeatTimeOf(record)).store(time, std::memory_order_relaxed);
-    std::atomic_ref<uint64_t> count(*repeatCountOf(record));
-    count.store(count.load(std::memory_order_relaxed) + 1, std::memory_order_release);
-#else
-    __atomic_store_n(repeatTimeOf(record), time, __ATOMIC_RELAXED);
-    __atomic_store_n(repeatCountOf(record), __atomic_load_n(repeatCountOf(record), __ATOMIC_RELAXED) + 1,
-                     __ATOMIC_RELEASE);
-#endif
+    storeShared(repeatTimeOf(record), time, std::memory_order_relaxed);
+    const uint64_t count = loadShared(repeatCountOf(record), std::memory_order_relaxed);
+    storeShared(repeatCountOf(record), count + 1, std::memory_order_release);
 }
 
 // Quill rounds each record's room in its ring up to a multiple of this; AsyncLog.cpp fails the build if it does not

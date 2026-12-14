@@ -248,25 +248,6 @@ static long long monotonicRawNs()
     return ts.tv_sec * FREQ_1GHz + ts.tv_nsec;
 }
 
-// A container may refuse perf events and a VM may report no rate in CPUID
-static uint64_t tsc_frequency_measured()
-{
-    const long long ns0 = monotonicRawNs();
-    const unsigned long long tsc0 = qpc();
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    const long long ns1 = monotonicRawNs();
-    const unsigned long long tsc1 = qpc();
-    return static_cast<uint64_t>(uint128_t(tsc1 - tsc0) * uint64_t(FREQ_1GHz) / static_cast<uint64_t>(ns1 - ns0));
-}
-
-static unsigned long long qpf()
-{
-    if (const uint64_t freq = tsc_frequency_from_kernel())
-        return freq;
-    if (const uint64_t freq = supports_constant_tsc() ? tsc_frequency_from_cpuid() : 0)
-        return freq;
-    return tsc_frequency_measured();
-}
 #elif defined(ARM64_COUNTER)
 // The CPU's virtual counter (CNTVCT_EL0) and its ticks in a second (CNTFRQ_EL0)
 static unsigned long long qpc()
@@ -309,6 +290,70 @@ static unsigned long long qpc()
     return static_cast<unsigned long long>(::timeTicks() + ::debug_qpcEpochBase());
 }
 #endif
+
+#if defined(POSIX_TSC) || defined(ARM64_COUNTER)
+struct ClockReading
+{
+    long long ticks;
+    long long ns;
+};
+
+// The clock read between two reads of the counter. A stop between them puts the two off by half the stop, so the
+// tightest of three readings is taken.
+static ClockReading readWithCounter(long long (*clockNs)())
+{
+    ClockReading reading = {};
+    long long gap = std::numeric_limits<long long>::max();
+    long long before = static_cast<long long>(qpc());
+    for (int i = 0; i < 3; ++i)
+    {
+        const long long ns = clockNs();
+        const long long after = static_cast<long long>(qpc());
+        if (after - before < gap)
+        {
+            gap = after - before;
+            reading = {before + gap / 2, ns};
+        }
+        before = after;
+    }
+    return reading;
+}
+#endif
+
+#if defined(POSIX_TSC)
+// A container may refuse perf events and a VM may report no rate in CPUID
+static uint64_t tsc_frequency_measured()
+{
+    constexpr long long kMeasuredNs = 20'000'000;
+    const ClockReading start = readWithCounter(monotonicRawNs);
+    ClockReading end = start;
+    while (end.ns - start.ns < kMeasuredNs)
+    {
+        std::this_thread::sleep_for(std::chrono::nanoseconds(kMeasuredNs - (end.ns - start.ns)));
+        end = readWithCounter(monotonicRawNs);
+    }
+    return static_cast<uint64_t>(uint128_t(end.ticks - start.ticks) * uint64_t(FREQ_1GHz)
+                                 / static_cast<uint64_t>(end.ns - start.ns));
+}
+
+static unsigned long long qpf()
+{
+    if (const uint64_t freq = tsc_frequency_from_kernel())
+        return freq;
+    if (const uint64_t freq = supports_constant_tsc() ? tsc_frequency_from_cpuid() : 0)
+        return freq;
+    return tsc_frequency_measured();
+}
+#endif
+
+long long debug_measuredFreq() // used by unit tests
+{
+#if defined(POSIX_TSC)
+    return static_cast<long long>(tsc_frequency_measured());
+#else
+    return static_cast<long long>(qpf());
+#endif
+}
 
 static void setFreq()
 {
@@ -358,22 +403,8 @@ static long long NOINLINE calcQpcEpochBase()
     base /= FREQ_10MHz;
     return static_cast<long long>(base);
 #elif defined(POSIX_TSC) || defined(ARM64_COUNTER)
-    // A stop between the two counter reads around the system time puts the clock off by half the stop: the tightest wins
-    long long at = 0, ns = 0, gap = std::numeric_limits<long long>::max();
-    long long before = static_cast<long long>(qpc());
-    for (int i = 0; i < 3; ++i)
-    {
-        const long long now = epochNs();
-        const long long after = static_cast<long long>(qpc());
-        if (after - before < gap)
-        {
-            gap = after - before;
-            at = before + gap / 2;
-            ns = now;
-        }
-        before = after;
-    }
-    return at - static_cast<long long>(int128_t(ns) * qpcFreq / FREQ_1GHz);
+    const ClockReading start = readWithCounter(epochNs);
+    return start.ticks - static_cast<long long>(int128_t(start.ns) * qpcFreq / FREQ_1GHz);
 #else
     return debug_qpcEpochBase();
 #endif
