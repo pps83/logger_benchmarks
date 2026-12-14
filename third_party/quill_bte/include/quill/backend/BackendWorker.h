@@ -879,11 +879,8 @@ private:
         {
           std::unique_lock<std::mutex> lock{_wake_up_mutex};
 
-          // Wait for a timeout or a notification to wake up. Clamp the timeout so that
-          // steady_clock::now() + timeout cannot overflow, which makes wait_for() return at once
-          // and turns e.g. a nanoseconds::max() "sleep until notified" setting into a busy spin.
-          constexpr std::chrono::nanoseconds max_sleep_duration{std::chrono::hours{24}};
-          std::chrono::nanoseconds timeout = (std::min)(_options.sleep_duration, max_sleep_duration);
+          // Wait for a timeout or a notification to wake up
+          std::chrono::nanoseconds timeout = limit_sleep_duration(_options.sleep_duration);
 
           if (waiting_for_grace_period)
           {

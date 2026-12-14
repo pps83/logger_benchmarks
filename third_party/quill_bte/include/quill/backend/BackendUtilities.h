@@ -11,6 +11,7 @@
 
 #ifndef QUILL_MODULE
   #include <cerrno>
+  #include <chrono>
   #include <cstdint>
   #include <cstring>
   #include <string>
@@ -361,6 +362,16 @@ QUILL_ATTRIBUTE_COLD inline void fault_pages_in(QUILL_MAYBE_UNUSED void* address
   constexpr int madv_populate_write{23};
   (void)::madvise(address, size, madv_populate_write);
 #endif
+}
+
+/**
+ * Limits the backend's sleep to 24 hours. With nanoseconds::max(), steady_clock::now() + duration
+ * overflows, wait_for() returns at once and the backend polls in a busy loop
+ */
+QUILL_NODISCARD constexpr std::chrono::nanoseconds limit_sleep_duration(std::chrono::nanoseconds duration) noexcept
+{
+  constexpr std::chrono::nanoseconds max_sleep_duration{std::chrono::hours{24}};
+  return (duration < max_sleep_duration) ? duration : max_sleep_duration;
 }
 
 /***/

@@ -15,6 +15,10 @@
 
 using namespace quill;
 
+// An unlimited nanoseconds::max() would overflow the wait's deadline and the backend would busy loop
+static_assert(detail::limit_sleep_duration(std::chrono::nanoseconds::max()) == std::chrono::hours{24});
+static_assert(detail::limit_sleep_duration(std::chrono::microseconds{500}) == std::chrono::microseconds{500});
+
 /***/
 TEST_CASE("backend_long_sleep_and_notify")
 {
@@ -23,14 +27,10 @@ TEST_CASE("backend_long_sleep_and_notify")
   static constexpr char const* filename = "log_backend_long_sleep_and_notify.log";
   static std::string const logger_name_prefix = "logger_";
 
-  // Start the backend thread. Sleep until notified: the maximum duration must not overflow the
-  // wait deadline and turn sleeping into a busy spin.
-  static std::atomic<uint64_t> poll_count{0};
+  // Start the backend thread, which sleeps until notified
   static std::atomic<bool> backend_idle{false};
   BackendOptions backend_options;
   backend_options.sleep_duration = std::chrono::nanoseconds::max();
-  backend_options.backend_worker_on_poll_begin = []()
-  { poll_count.fetch_add(1, std::memory_order_relaxed); };
   backend_options.backend_worker_on_poll_end = []() { backend_idle.store(true); };
   Backend::start(backend_options);
 
@@ -77,10 +77,6 @@ TEST_CASE("backend_long_sleep_and_notify")
 
   // The backend worker is still sleeping here so no file should exist
   REQUIRE_EQ(testing::file_contents(filename).size(), 0);
-
-  // A sleeping backend polls only a few times; a spinning one polls millions of times per second
-  std::this_thread::sleep_for(std::chrono::milliseconds{200});
-  REQUIRE_LT(poll_count.load(std::memory_order_relaxed), 1000u);
 
   // Notify the backend to wake up and process. The stop below would wake it too, so it comes only
   // once the records are written
