@@ -11,7 +11,7 @@ bte is backtest-engine's `LOG` (`bte/` is a copy made by `tools/sync_bte.py`). I
 replaces Quill's front end.
 - A LOG's code is generated inline at the call site and writes the record straight into the thread's queue. Numbers
   and string literals cost no call; a literal is stored as its address, with no copy and no length taken.
-  backtest-engine's tests check the disassembly of the Release builds for that.
+  The Release build here checks the disassembly of each example.
 - Text that is not a literal (a `std::string`) costs one call: the call site passes its pointer and size to one
   shared function that copies it. Quill copies the text inline at the call site; the std::string table shows about
   the same time for both. bte's way is on purpose: its call site is much smaller (the tables under "Code size"
@@ -21,6 +21,16 @@ replaces Quill's front end.
 - bte counts a line equal to its thread's previous one instead of writing it again. No other logger here does that,
   so the benchmarks build bte without it (`DISABLE_LOG_REPEAT_CHECK`), except "bte, repeated line counted" in the
   table of the same line logged again.
+
+Run `python tools/sync_bte.py <backtest-engine-checkout>` before checking a logger change. The script updates
+the logger and its runtime tests. This repository owns the call sites, the seven size probes and their build checks.
+The default Release build and the standalone build of `bte/` both run `bte_log_checks`. To run just these checks,
+use `cmake --build <build-dir> --config Release --target bte_log_checks`.
+
+The checks count external calls and tail jumps, including two calls to the same helper. They also compare the
+linked sizes of programs using printf, LLOG, LOG and vLOG. A failed check stops the build. In particular, LLOG
+must add at most half as many bytes as LOG over printf. Keep these probes here so backtest-engine's tests never
+need to run a compiler or linker.
 
 The fork adds to Quill what bte needs: compact records, raw TSC timestamps, a hook run as the backend thread starts,
 and a faster first log (queue memory from VirtualAlloc on Windows, its pages faulted in by the backend thread).
