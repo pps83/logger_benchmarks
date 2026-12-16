@@ -1,8 +1,14 @@
 # cmake -DTOOL=<objdump or llvm-objdump> -DOBJECT=<LogCallSites object> [-DEXTRA_ALLOWED=<symbol>] -P <this file>
-# Fails when a logCallSite function reads the counter other than inline, once for its record and once for a repeat (none
-# when kLogMode 0 leaves it a bare return), or calls or jumps anywhere but LOG's cold path, afterFastWrite; or when a
+# Fails when a logCallSite function reads the counter other than inline, once for its record and once for a repeat,
+# or calls or jumps anywhere but LOG's cold path, afterFastWrite. Also fails when a
 # logCallSiteOne function, whose record has text or a custom type, reads the counter or makes other than exactly one call
 cmake_minimum_required(VERSION 3.28) # without it, -P runs the script with CMake's old policies and no IN_LIST
+if (CONFIG STREQUAL "Debug")
+  return()
+endif()
+if (NOT TOOL)
+  message(FATAL_ERROR "The LOG call check needs llvm-objdump or objdump. Set LOG_DISASSEMBLER to its path.")
+endif()
 
 macro(objdumpLines var)
   execute_process(COMMAND "${TOOL}" ${ARGN} "${OBJECT}" OUTPUT_VARIABLE out RESULT_VARIABLE rc)
@@ -42,9 +48,7 @@ if (EXTRA_ALLOWED)
   string(APPEND oneCallAllowed "|${EXTRA_ALLOWED}")
 endif()
 
-# A call or jump to the function itself, its cold part or a local label (MSVC's $LN11, Mach-O's ltmp0) is no call out;
-# a one-call function counts the other targets, each once, as each of its paths ends in the same call; a zero-call
-# function allows only LOG's own cold paths
+# Ignore local branches and the function's cold part. Count each call or tail jump even if two have the same target.
 macro(callOut target)
   if (NOT "${target}" MATCHES "${base}|^\\$|^ltmp[0-9]+$")
     if (oneCall)
@@ -85,7 +89,7 @@ foreach (line IN LISTS lines)
     if (name MATCHES "^__ehhandler")
       continue()
     endif()
-    if (name MATCHES "(${sitePattern})")
+    if (name MATCHES "^_?(${sitePattern})([.]cold)?$")
       set(function "${name}")
       set(base "${CMAKE_MATCH_1}")
       if (base IN_LIST oneCallSites)
@@ -148,21 +152,22 @@ checkPending()
 foreach (base IN LISTS zeroCallSites)
   if (NOT base IN_LIST found)
     list(APPEND failures "${base}: not in ${OBJECT}")
-  elseif (NOT reads_${base} MATCHES "^[12]$" AND NOT (reads_${base} EQUAL 0 AND bareReturn_${base}))
-    list(APPEND failures "${base}: ${reads_${base}} counter reads, not one or two")
+  elseif (bareReturn_${base})
+    list(APPEND failures "${base} only returns, its LOG is missing")
+  elseif (NOT reads_${base} MATCHES "^[12]$")
+    list(APPEND failures "${base} has ${reads_${base}} counter reads, expected one or two")
   endif()
 endforeach()
 foreach (base IN LISTS oneCallSites)
   set(targets "${targets_${base}}")
-  list(REMOVE_DUPLICATES targets)
   list(LENGTH targets calls)
   list(JOIN targets ", " called)
   if (NOT base IN_LIST found)
     list(APPEND failures "${base}: not in ${OBJECT}")
   elseif (NOT reads_${base} EQUAL 0)
     list(APPEND failures "${base}: ${reads_${base}} counter reads, not none")
-  elseif (NOT calls EQUAL 1 AND NOT (calls EQUAL 0 AND bareReturn_${base}))
-    list(APPEND failures "${base}: calls ${calls} functions, not one: ${called}")
+  elseif (bareReturn_${base} OR NOT calls EQUAL 1)
+    list(APPEND failures "${base}: expected one external call or tail jump, found ${calls} (${called})")
   endif()
 endforeach()
 if (failures)

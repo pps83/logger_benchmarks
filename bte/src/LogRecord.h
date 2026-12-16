@@ -42,7 +42,7 @@ struct FixedString
 
     constexpr std::string_view view() const
     {
-        return std::string_view(data);
+        return std::string_view(data, N - 1);
     }
 };
 

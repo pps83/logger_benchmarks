@@ -726,7 +726,10 @@ TEST_F(LogTest, ALineLoggedLaterIsStillOnTheWallClock)
     EXPECT_EXIT(
     {
         LOG("starts the logger");
-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        // A sleep can return early, so check steady_clock, which the logger does not use
+        const auto later = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+        while (std::chrono::steady_clock::now() < later)
+            std::this_thread::sleep_until(later);
         logTimedLine();
         exit(0);
     },
@@ -2922,6 +2925,9 @@ static void holdTheLoggerThread()
         std::this_thread::yield();
 }
 
+// 1 while the logger thread is held writing "held line", 2 lets it go on
+static std::atomic<int> gHeldLine {0};
+
 // Called on the logger thread for its lines
 static void captureLine(uint32_t threadId, std::string_view threadName, std::string_view message)
 {
@@ -2931,8 +2937,13 @@ static void captureLine(uint32_t threadId, std::string_view threadName, std::str
     }
     if (message == kStraddlingRecord || message == kHoldTheLoggerThread)
         holdTheLoggerThread();
-    if (message.starts_with("slow line "))
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    // Held only from 0: a case that gave up on the line has let it go for good
+    int notHeld = 0;
+    if (message == "held line" && gHeldLine.compare_exchange_strong(notHeld, 1))
+    {
+        while (gHeldLine.load() != 2)
+            std::this_thread::yield();
+    }
 }
 
 // In this process, lines taken from the sink; each case logs from a new thread, so nothing earlier counts as a repeat
@@ -3453,32 +3464,49 @@ TEST_F(LogLinesTest, LoggerThreadWritesAnIdleCount)
     EXPECT_EQ(capturedRepeats("idle repeat"), 2u);
 }
 
-static void logSlowLines()
+static void logLinesBehindAHeldOne()
 {
+    LOG("held line");
     for (int i = 0; i < 30; ++i)
-        LOG("slow line %d", i);
+        LOG("line behind the held one %d", i);
 }
 
-static void repeatThenWaitForTheCount()
+static void repeatThenWaitForTheCount(std::atomic<bool>& repeated)
 {
     for (int i = 0; i < 3; ++i)
-        LOG("repeat behind slow lines");
+        LOG("repeat behind held lines");
+    repeated.store(true);
     while (gStep.load() != 2)
         std::this_thread::yield();
 }
 
-// The logger thread writes one slow line per poll, so the repeated line waits behind them after leaving its queue
+// The logger thread is held writing a line while the repeats are logged, so the repeated line waits behind the lines
 TEST_F(LogLinesTest, IdleCountFollowsALineThatWaitsToBeWritten)
 {
+    if constexpr (kLogMode == 0)
+        GTEST_SKIP() << "logging is compiled out";
     gStep.store(0);
-    std::thread slow(logSlowLines);
-    slow.join();
+    gHeldLine.store(0);
+    std::thread held(logLinesBehindAHeldOne);
+    held.join();
+    const auto until = std::chrono::steady_clock::now() + kLoggerThreadWait;
+    while (gHeldLine.load() != 1 && std::chrono::steady_clock::now() < until)
+        std::this_thread::yield();
+    if (gHeldLine.load() != 1)
+    {
+        gHeldLine.store(2);
+        FAIL() << "the logger thread did not write the held line";
+    }
     uint32_t id = 0;
-    std::thread repeater([&id] {
+    std::atomic<bool> repeated{false};
+    std::thread repeater([&id, &repeated] {
         id = currentThreadId();
-        repeatThenWaitForTheCount();
+        repeatThenWaitForTheCount(repeated);
     });
-    EXPECT_TRUE(waitForLoggerThreadRepeats("repeat behind slow lines", 2));
+    while (!repeated.load())
+        std::this_thread::yield();
+    gHeldLine.store(2);
+    EXPECT_TRUE(waitForLoggerThreadRepeats("repeat behind held lines", 2));
     gStep.store(2);
     repeater.join();
     LOG();
@@ -3492,8 +3520,8 @@ TEST_F(LogLinesTest, IdleCountFollowsALineThatWaitsToBeWritten)
         }
     }
     ASSERT_EQ(lines.size(), 2u);
-    EXPECT_EQ(lines[0], "repeat behind slow lines");
-    EXPECT_EQ(repeatsIn(lines[1], "repeat behind slow lines"), 2u);
+    EXPECT_EQ(lines[0], "repeat behind held lines");
+    EXPECT_EQ(repeatsIn(lines[1], "repeat behind held lines"), 2u);
 }
 
 static void repeatUntilTold()

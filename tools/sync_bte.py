@@ -8,7 +8,7 @@ import shutil
 import sys
 from pathlib import Path
 
-# Every file of the logger and its tests; nothing in them includes a backtest-engine file not listed here
+# The logger and its runtime tests come from backtest-engine. The size and assembly checks belong to this repository.
 FILES = [
     "src/AsyncLog.cpp",
     "src/AsyncLog.h",
@@ -42,18 +42,8 @@ FILES = [
     "src/time.cpp",
     "src/time_tsc.cpp",
     "src/vlog.cpp",
-    "src/test/LogCallSiteCheck.cmake",
-    "src/test/LogCallSites.cpp",
     "src/test/LogCrashTest.cpp",
     "src/test/LogEarlyInit.cpp",
-    "src/test/LogSizeCheck.cmake",
-    "src/test/LogSizeLlog.cpp",
-    "src/test/LogSizeLlogFmt.cpp",
-    "src/test/LogSizeLog.cpp",
-    "src/test/LogSizeLogFmt.cpp",
-    "src/test/LogSizePrintf.cpp",
-    "src/test/LogSizeVlogMany.cpp",
-    "src/test/LogSizeVlogOne.cpp",
     "src/test/LogTest.cpp",
     "src/test/TestFile.h",
 ]
@@ -72,8 +62,9 @@ def main() -> int:
         return 1
     for name in FILES:
         (destination / name).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source / name, destination / name)
-    print(f"copied {len(FILES)} files from {source} to {destination}")
+        if not (destination / name).is_file() or (source / name).read_bytes() != (destination / name).read_bytes():
+            shutil.copyfile(source / name, destination / name)
+    print(f"synced {len(FILES)} files from {source} to {destination}")
     return 0
 
 

@@ -5,6 +5,9 @@
 # Fails when LLOG links code that only LOG needs, such as the async logger, when a printf format links std::format,
 # or when vLOG makes code for each list of argument types
 cmake_minimum_required(VERSION 3.28)
+if (CONFIG STREQUAL "Debug")
+  return()
+endif()
 
 foreach (program PRINTF LLOG LOG LLOG_FMT LOG_FMT VLOG_ONE VLOG_MANY)
   file(SIZE "${${program}}" ${program}_SIZE)

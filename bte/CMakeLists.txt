@@ -59,11 +59,10 @@ add_executable(bte_log_tests
 target_include_directories(bte_log_tests PRIVATE src/test)
 target_link_libraries(bte_log_tests PRIVATE btelog gtest)
 
-# An optimized build fails when a LOG call site makes a call (src/test/LogCallSiteCheck.cmake)
-add_library(log_call_sites OBJECT src/test/LogCallSites.cpp)
-target_link_libraries(log_call_sites PRIVATE btelog)
-target_sources(bte_log_tests PRIVATE $<TARGET_OBJECTS:log_call_sites>)
+# The checks use the logger with its normal settings, including the repeat check.
 if (NOT CMAKE_BUILD_TYPE STREQUAL "Debug" AND NOT CMAKE_CXX_FLAGS MATCHES "sanitize")
+    add_library(log_call_sites OBJECT src/test/LogCallSites.cpp)
+    target_link_libraries(log_call_sites PRIVATE btelog)
     # Without the compiler's stack checks, every call a LOG site makes is LOG's own
     if (MSVC)
         target_compile_options(log_call_sites PRIVATE /GS-)
@@ -75,18 +74,6 @@ if (NOT CMAKE_BUILD_TYPE STREQUAL "Debug" AND NOT CMAKE_CXX_FLAGS MATCHES "sanit
         target_compile_options(log_call_sites PRIVATE -fno-stack-protector)
         set(LOG_DISASSEMBLER "${CMAKE_OBJDUMP}")
     endif()
-    if (LOG_DISASSEMBLER)
-        add_custom_command(TARGET bte_log_tests POST_BUILD
-            COMMAND ${CMAKE_COMMAND} "-DTOOL=${LOG_DISASSEMBLER}" "-DOBJECT=$<TARGET_OBJECTS:log_call_sites>"
-                    -P ${CMAKE_CURRENT_SOURCE_DIR}/src/test/LogCallSiteCheck.cmake
-            COMMENT "Checking that LOG call sites call nothing on their fast path")
-    else()
-        message(WARNING "No llvm-objdump: the LOG call sites go unchecked")
-    endif()
-endif()
-
-# An optimized build fails when a log call links code it does not need (src/test/LogSizeCheck.cmake)
-if (NOT CMAKE_BUILD_TYPE STREQUAL "Debug" AND NOT CMAKE_CXX_FLAGS MATCHES "sanitize")
     add_executable(log_size_printf src/test/LogSizePrintf.cpp)
     add_executable(log_size_llog src/test/LogSizeLlog.cpp)
     add_executable(log_size_log src/test/LogSizeLog.cpp)
@@ -97,16 +84,22 @@ if (NOT CMAKE_BUILD_TYPE STREQUAL "Debug" AND NOT CMAKE_CXX_FLAGS MATCHES "sanit
     foreach (target log_size_llog log_size_log log_size_llog_fmt log_size_log_fmt log_size_vlog_one log_size_vlog_many)
         target_link_libraries(${target} PRIVATE btelog)
     endforeach()
-    add_dependencies(log_size_log_fmt log_size_printf log_size_llog log_size_log log_size_llog_fmt log_size_vlog_one
-                     log_size_vlog_many)
-    add_dependencies(bte_log_tests log_size_log_fmt)
-    add_custom_command(TARGET log_size_log_fmt POST_BUILD
+    # Check all inputs, even if the last program to link did not change.
+    add_custom_target(bte_log_checks ALL
+        COMMAND ${CMAKE_COMMAND} "-DCONFIG=$<CONFIG>" "-DTOOL=${LOG_DISASSEMBLER}"
+                "-DOBJECT=$<TARGET_OBJECTS:log_call_sites>"
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/src/test/LogCallSiteCheck.cmake
         COMMAND ${CMAKE_COMMAND} "-DPRINTF=$<TARGET_FILE:log_size_printf>" "-DLLOG=$<TARGET_FILE:log_size_llog>"
+                "-DCONFIG=$<CONFIG>"
                 "-DLOG=$<TARGET_FILE:log_size_log>" "-DLLOG_FMT=$<TARGET_FILE:log_size_llog_fmt>"
                 "-DLOG_FMT=$<TARGET_FILE:log_size_log_fmt>" "-DVLOG_ONE=$<TARGET_FILE:log_size_vlog_one>"
                 "-DVLOG_MANY=$<TARGET_FILE:log_size_vlog_many>"
                 -P ${CMAKE_CURRENT_SOURCE_DIR}/src/test/LogSizeCheck.cmake
-        COMMENT "Checking that LLOG links far less than LOG")
+        DEPENDS log_call_sites log_size_printf log_size_llog log_size_log log_size_llog_fmt log_size_log_fmt
+                log_size_vlog_one log_size_vlog_many
+        COMMENT "Checking LOG calls and linked program sizes" VERBATIM)
+    add_dependencies(bte_log_tests bte_log_checks)
+    add_dependencies(btelog_no_repeat bte_log_checks)
 endif()
 
 add_executable(log_stress log_stress.cpp src/random.cpp)
