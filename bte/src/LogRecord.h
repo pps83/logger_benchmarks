@@ -212,6 +212,13 @@ struct CText
     long long limit;
 };
 
+// A std::string argument by its address: its text is read in that one call too, so the call site has no test of its own
+struct StringText
+{
+    const std::string* text;
+    long long limit;
+};
+
 // A string literal or adjacent ones and nothing else: a leading quote can also start an expression giving a local array
 consteval bool isLiteralSpelling(std::string_view text)
 {
@@ -605,6 +612,11 @@ inline std::string_view textOf(CText value)
     return textView(value.text, value.limit);
 }
 
+inline std::string_view textOf(StringText value)
+{
+    return textView(*value.text, value.limit);
+}
+
 template <typename F>
 FORCEINLINE F textOf(F value)
 {
@@ -613,7 +625,8 @@ FORCEINLINE F textOf(F value)
 
 // A field whose text is copied: its record is written in one out-of-line call
 template <typename F>
-constexpr bool isText = std::is_same_v<F, std::string_view> || std::is_same_v<F, CText>;
+constexpr bool isText =
+    std::is_same_v<F, std::string_view> || std::is_same_v<F, CText> || std::is_same_v<F, StringText>;
 
 // What a record stores for an argument: a scalar, a literal's address, or a string's text
 template <Kind K, ArgUse U, bool Quoted, typename T>
@@ -628,6 +641,8 @@ FORCEINLINE auto field(const T& value, long long precision)
         return CText {value, textBound<D>(U.limit == -2 ? precision : U.limit)};
     else if constexpr (isString<D> && std::is_pointer_v<D>)
         return CText {value, U.limit == -2 ? precision : U.limit};
+    else if constexpr (std::is_same_v<D, std::string>)
+        return StringText {&value, U.limit == -2 ? precision : U.limit};
     else if constexpr (isString<D>)
         return textView(value, U.limit == -2 ? precision : U.limit);
     else
@@ -1294,11 +1309,20 @@ FORCEINLINE void logOne(const char (&text)[N])
         recordCText<Llog>(CText {text, static_cast<long long>(N)});
 }
 
+// A std::string alone: its text is read in here, so the call site makes this one call
+template <bool Llog>
+NOINLINE void recordStringText(const std::string& text)
+{
+    recordText<Llog>(std::string_view(text));
+}
+
 template <bool Quoted, bool Llog = false, typename T>
 FORCEINLINE void logOne(const T& text)
 {
     if constexpr (std::is_pointer_v<T>)
         recordCText<Llog>(CText {text, -1});
+    else if constexpr (std::is_same_v<T, std::string>)
+        recordStringText<Llog>(text);
     else
         recordText<Llog>(std::string_view(text));
 }
