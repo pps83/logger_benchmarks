@@ -19,7 +19,31 @@
 #include <cstddef>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
+
+// From folly/Traits.h: what this file uses of it
+namespace folly {
+struct nonesuch {
+  ~nonesuch() = delete;
+  nonesuch(nonesuch const&) = delete;
+  void operator=(nonesuch const&) = delete;
+};
+namespace detail {
+template <typename Void, typename D, template <typename...> class, typename...>
+struct detected_ {
+  using type = D;
+};
+template <typename D, template <typename...> class T, typename... A>
+struct detected_<std::void_t<T<A...>>, D, T, A...> {
+  using type = T<A...>;
+};
+} // namespace detail
+template <template <typename...> class T, typename... A>
+using detected_t = typename detail::detected_<void, nonesuch, T, A...>::type;
+template <template <typename...> class T, typename... A>
+inline constexpr bool is_detected_v = requires { typename T<A...>; };
+} // namespace folly
 
 // On MSVC an incorrect <version> header gets picked up
 #if !defined(_MSC_VER) && __has_include(<version>)
@@ -39,16 +63,24 @@ struct FollyMemoryDetailTranslationUnitTag {};
 } // namespace
 namespace folly {
 namespace detail {
-template <typename T>
-void unsafeStringSetLargerSize(std::basic_string<T>& s, std::size_t n);
+// The allocators whose strings FOLLY_DECLARE_STRING_RESIZE_WITHOUT_INIT
+// declares, so that only those strings are detected.
+template <typename T, typename Alloc>
+inline constexpr bool is_string_resize_without_init_allocator_v =
+    std::is_same_v<Alloc, std::allocator<T>>;
+
+template <typename T, typename Alloc>
+void unsafeStringSetLargerSize(
+    std::basic_string<T, std::char_traits<T>, Alloc>& s, std::size_t n);
 template <typename T>
 void unsafeVectorSetLargerSize(std::vector<T>& v, std::size_t n);
 } // namespace detail
 
 /*
  * This file provides helper functions resizeWithoutInitialization()
- * that can resize std::basic_string or std::vector without constructing
- * or initializing new elements.
+ * that can resize containers without constructing or initializing new
+ * elements.  Support is provided for std::basic_string, std::vector, and
+ * any container that exposes resize_without_initialization().
  *
  * IMPORTANT: These functions can be unsafe if used improperly.  If you
  * don't write to an element with index >= oldSize and < newSize, reading
@@ -82,6 +114,8 @@ void unsafeVectorSetLargerSize(std::vector<T>& v, std::size_t n);
  * chopped off with a second call to .resize().
  */
 
+namespace detail {
+
 /**
  * Like calling s.resize(n), but when growing the string does not
  * initialize new elements.  It is undefined behavior to read from
@@ -95,12 +129,11 @@ void unsafeVectorSetLargerSize(std::vector<T>& v, std::size_t n);
  *
  * IMPORTANT: Read the warning at the top of this header file.
  */
-template <
-    typename T,
-    typename =
-        typename std::enable_if<std::is_trivially_destructible<T>::value>::type>
-inline void resizeWithoutInitialization(
-    std::basic_string<T>& s, std::size_t n) {
+template <typename T, typename Alloc>
+  requires std::is_trivially_destructible_v<T> &&
+    is_string_resize_without_init_allocator_v<T, Alloc>
+inline void resizeWithoutInitializationImpl(
+    std::basic_string<T, std::char_traits<T>, Alloc>& s, std::size_t n) {
   if (n <= s.size()) {
     s.resize(n);
   } else {
@@ -109,7 +142,7 @@ inline void resizeWithoutInitialization(
     if (n > s.capacity()) {
       s.reserve(n);
     }
-    detail::unsafeStringSetLargerSize(s, n);
+    unsafeStringSetLargerSize(s, n);
   }
 }
 
@@ -134,32 +167,68 @@ inline void resizeWithoutInitialization(
  *
  * IMPORTANT: Read the warning at the top of this header file.
  */
-template <
-    typename T,
-    typename = typename std::enable_if<
-        std::is_trivially_destructible<T>::value &&
-        !std::is_same<T, bool>::value>::type>
-void resizeWithoutInitialization(std::vector<T>& v, std::size_t n) {
+template <typename T>
+  requires(std::is_trivially_destructible_v<T> && !std::is_same_v<T, bool>)
+void resizeWithoutInitializationImpl(std::vector<T>& v, std::size_t n) {
   if (n <= v.size()) {
     v.resize(n);
   } else {
     if (n > v.capacity()) {
       v.reserve(n);
     }
-    detail::unsafeVectorSetLargerSize(v, n);
+    unsafeVectorSetLargerSize(v, n);
   }
 }
+
+template <typename C, typename... A>
+using detect_resize_without_initialization_member =
+    decltype(std::declval<C&>().resize_without_initialization(
+        std::declval<A>()...));
+
+template <typename C>
+using resize_without_initialization_value_type =
+    typename std::remove_cvref_t<C>::value_type;
+
+template <typename C>
+inline constexpr bool has_resize_without_initialization_member_v =
+    is_detected_v<
+        detect_resize_without_initialization_member,
+        C,
+        std::size_t> &&
+    std::is_trivially_destructible_v<
+        detected_t<resize_without_initialization_value_type, C>>;
+
+struct resize_without_initialization_fn {
+  template <typename C>
+    requires has_resize_without_initialization_member_v<C>
+  void operator()(C& c, std::size_t n) const {
+    c.resize_without_initialization(n);
+  }
+
+  template <typename C>
+  auto operator()(C& c, std::size_t n) const
+      -> decltype(resizeWithoutInitializationImpl(c, n)) {
+    resizeWithoutInitializationImpl(c, n);
+  }
+};
+
+} // namespace detail
+
+inline constexpr detail::resize_without_initialization_fn
+    resizeWithoutInitialization{};
 
 namespace detail {
 
 // This machinery bridges template expansion and macro expansion
-#define FOLLY_DECLARE_STRING_RESIZE_WITHOUT_INIT_IMPL(TYPE)                    \
+#define FOLLY_DECLARE_STRING_RESIZE_WITHOUT_INIT_IMPL(TYPE, ALLOC)             \
   namespace folly {                                                            \
   namespace detail {                                                           \
-  void unsafeStringSetLargerSizeImpl(std::basic_string<TYPE>& s, std::size_t); \
+  void unsafeStringSetLargerSizeImpl(                                          \
+      std::basic_string<TYPE, std::char_traits<TYPE>, ALLOC>& s, std::size_t); \
   template <>                                                                  \
-  inline void unsafeStringSetLargerSize<TYPE>(                                 \
-      std::basic_string<TYPE> & s, std::size_t n) {                            \
+  inline void unsafeStringSetLargerSize<TYPE, ALLOC>(                          \
+      std::basic_string<TYPE, std::char_traits<TYPE>, ALLOC> & s,              \
+      std::size_t n) {                                                         \
     unsafeStringSetLargerSizeImpl(s, n);                                       \
   }                                                                            \
   }                                                                            \
@@ -168,45 +237,60 @@ namespace detail {
 #if defined(_LIBCPP_STRING)
 // libc++
 
-template <typename Tag, typename T, typename A, A Ptr__set_size>
+template <typename Tag, typename T, typename Alloc, typename A, A Ptr__set_size>
 struct MakeUnsafeStringSetLargerSize {
   friend void unsafeStringSetLargerSizeImpl(
-      std::basic_string<T>& s, std::size_t n) {
+      std::basic_string<T, std::char_traits<T>, Alloc>& s, std::size_t n) {
     // s.__set_size(n);
     (s.*Ptr__set_size)(n);
     (&s[0])[n] = '\0';
   }
 };
 
-#define FOLLY_DECLARE_STRING_RESIZE_WITHOUT_INIT(TYPE)            \
+#define FOLLY_DETAIL_DECLARE_STRING_RESIZE_WITHOUT_INIT(TYPE, ALLOC)        \
+  template struct folly::detail::MakeUnsafeStringSetLargerSize<             \
+      FollyMemoryDetailTranslationUnitTag,                                  \
+      TYPE,                                                                 \
+      ALLOC,                                                                \
+      void (std::basic_string<TYPE, std::char_traits<TYPE>, ALLOC>::*)(     \
+          std::size_t),                                                     \
+      &std::basic_string<TYPE, std::char_traits<TYPE>, ALLOC>::__set_size>; \
+  FOLLY_DECLARE_STRING_RESIZE_WITHOUT_INIT_IMPL(TYPE, ALLOC)
+
+#define FOLLY_DETAIL_DECLARE_STD_STRING_RESIZE_WITHOUT_INIT(TYPE) \
   template void std::basic_string<TYPE>::__set_size(std::size_t); \
-  template struct folly::detail::MakeUnsafeStringSetLargerSize<   \
-      FollyMemoryDetailTranslationUnitTag,                        \
-      TYPE,                                                       \
-      void (std::basic_string<TYPE>::*)(std::size_t),             \
-      &std::basic_string<TYPE>::__set_size>;                      \
-  FOLLY_DECLARE_STRING_RESIZE_WITHOUT_INIT_IMPL(TYPE)
+  FOLLY_DETAIL_DECLARE_STRING_RESIZE_WITHOUT_INIT(TYPE, std::allocator<TYPE>)
 
 #elif defined(_GLIBCXX_STRING) && _GLIBCXX_USE_CXX11_ABI
 // libstdc++ new implementation with SSO
 
-template <typename Tag, typename T, typename A, A Ptr_M_set_length>
+template <
+    typename Tag,
+    typename T,
+    typename Alloc,
+    typename A,
+    A Ptr_M_set_length>
 struct MakeUnsafeStringSetLargerSize {
   friend void unsafeStringSetLargerSizeImpl(
-      std::basic_string<T>& s, std::size_t n) {
+      std::basic_string<T, std::char_traits<T>, Alloc>& s, std::size_t n) {
     // s._M_set_length(n);
     (s.*Ptr_M_set_length)(n);
   }
 };
 
-#define FOLLY_DECLARE_STRING_RESIZE_WITHOUT_INIT(TYPE)               \
+#define FOLLY_DETAIL_DECLARE_STRING_RESIZE_WITHOUT_INIT(TYPE, ALLOC)           \
+  template struct folly::detail::MakeUnsafeStringSetLargerSize<                \
+      FollyMemoryDetailTranslationUnitTag,                                     \
+      TYPE,                                                                    \
+      ALLOC,                                                                   \
+      void (std::basic_string<TYPE, std::char_traits<TYPE>, ALLOC>::*)(        \
+          std::size_t),                                                        \
+      &std::basic_string<TYPE, std::char_traits<TYPE>, ALLOC>::_M_set_length>; \
+  FOLLY_DECLARE_STRING_RESIZE_WITHOUT_INIT_IMPL(TYPE, ALLOC)
+
+#define FOLLY_DETAIL_DECLARE_STD_STRING_RESIZE_WITHOUT_INIT(TYPE)    \
   template void std::basic_string<TYPE>::_M_set_length(std::size_t); \
-  template struct folly::detail::MakeUnsafeStringSetLargerSize<      \
-      FollyMemoryDetailTranslationUnitTag,                           \
-      TYPE,                                                          \
-      void (std::basic_string<TYPE>::*)(std::size_t),                \
-      &std::basic_string<TYPE>::_M_set_length>;                      \
-  FOLLY_DECLARE_STRING_RESIZE_WITHOUT_INIT_IMPL(TYPE)
+  FOLLY_DETAIL_DECLARE_STRING_RESIZE_WITHOUT_INIT(TYPE, std::allocator<TYPE>)
 
 #elif defined(_GLIBCXX_STRING)
 // libstdc++ old implementation
@@ -227,7 +311,7 @@ struct MakeUnsafeStringSetLargerSize {
   }
 };
 
-#define FOLLY_DECLARE_STRING_RESIZE_WITHOUT_INIT(TYPE)                      \
+#define FOLLY_DETAIL_DECLARE_STD_STRING_RESIZE_WITHOUT_INIT(TYPE)           \
   template std::basic_string<TYPE>::_Rep* std::basic_string<TYPE>::_M_rep() \
       const;                                                                \
   template void std::basic_string<TYPE>::_Rep::_M_set_length_and_sharable(  \
@@ -239,7 +323,7 @@ struct MakeUnsafeStringSetLargerSize {
       &std::basic_string<TYPE>::_M_rep,                                     \
       void (std::basic_string<TYPE>::_Rep::*)(std::size_t),                 \
       &std::basic_string<TYPE>::_Rep::_M_set_length_and_sharable>;          \
-  FOLLY_DECLARE_STRING_RESIZE_WITHOUT_INIT_IMPL(TYPE)
+  FOLLY_DECLARE_STRING_RESIZE_WITHOUT_INIT_IMPL(TYPE, std::allocator<TYPE>)
 
 #elif defined(_MSC_VER)
 
@@ -269,13 +353,13 @@ struct MakeUnsafeStringSetLargerSize {
   }
 };
 
-#define FOLLY_DECLARE_STRING_RESIZE_WITHOUT_INIT(TYPE)          \
-  template struct folly::detail::MakeUnsafeStringSetLargerSize< \
-      FollyMemoryDetailTranslationUnitTag,                      \
-      TYPE,                                                     \
-      void (std::basic_string<TYPE>::*)(std::size_t),           \
-      &std::basic_string<TYPE>::_Eos>;                          \
-  FOLLY_DECLARE_STRING_RESIZE_WITHOUT_INIT_IMPL(TYPE)
+#define FOLLY_DETAIL_DECLARE_STD_STRING_RESIZE_WITHOUT_INIT(TYPE) \
+  template struct folly::detail::MakeUnsafeStringSetLargerSize<   \
+      FollyMemoryDetailTranslationUnitTag,                        \
+      TYPE,                                                       \
+      void (std::basic_string<TYPE>::*)(std::size_t),             \
+      &std::basic_string<TYPE>::_Eos>;                            \
+  FOLLY_DECLARE_STRING_RESIZE_WITHOUT_INIT_IMPL(TYPE, std::allocator<TYPE>)
 #else
 #warning \
     "No implementation for resizeWithoutInitialization of std::basic_string"
@@ -283,6 +367,11 @@ struct MakeUnsafeStringSetLargerSize {
 
 } // namespace detail
 } // namespace folly
+
+#if defined(FOLLY_DETAIL_DECLARE_STD_STRING_RESIZE_WITHOUT_INIT)
+#define FOLLY_DECLARE_STRING_RESIZE_WITHOUT_INIT(TYPE) \
+  FOLLY_DETAIL_DECLARE_STD_STRING_RESIZE_WITHOUT_INIT(TYPE)
+#endif
 
 #if defined(FOLLY_DECLARE_STRING_RESIZE_WITHOUT_INIT)
 FOLLY_DECLARE_STRING_RESIZE_WITHOUT_INIT(char)
@@ -317,11 +406,22 @@ struct std_vector_layout {
   pointer __begin_;
   pointer __end_;
 #ifdef _LIBCPP_COMPRESSED_PAIR
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wgnu-anonymous-struct"
   _LIBCPP_COMPRESSED_PAIR(pointer, __cap_ = nullptr, allocator_type, __alloc_);
+#pragma GCC diagnostic pop
 #else
   std::__compressed_pair<pointer, allocator_type> __end_cap_;
 #endif
 };
+
+// Precompute the offset in a variable-template initializer. The clang-21
+// parser crashes (SIGSEGV) when offsetof is applied to a template-dependent
+// type inside a function-template body; std_vector_layout<T> is still
+// dependent here, but evaluating offsetof in this context sidesteps the crash.
+template <typename T>
+inline constexpr std::size_t kVectorEndOffset =
+    offsetof(std_vector_layout<T>, __end_);
 
 template <typename T>
 void unsafeVectorSetLargerSize(std::vector<T>& v, std::size_t n) {
@@ -335,7 +435,7 @@ void unsafeVectorSetLargerSize(std::vector<T>& v, std::size_t n) {
 
   auto const s = v.size();
 
-  auto& e = *reinterpret_cast<pointer*>(l + offsetof(fake, __end_));
+  auto& e = *reinterpret_cast<pointer*>(l + kVectorEndOffset<T>);
   e += (n - s);
 
   // libc++ contiguous containers use special annotation functions that help
@@ -343,7 +443,17 @@ void unsafeVectorSetLargerSize(std::vector<T>& v, std::size_t n) {
   // enabled we need to call the appropriate annotation functions in order to
   // stop ASAN from reporting false positives. When ASAN is disabled, the
   // annotation function is a no-op.
-#if __has_feature(address_sanitizer)
+#if defined(_LIBCPP_HAS_ASAN)
+#define FOLLY_ASAN_ANNOTATE_CONTIGUOUS_CONTAINER _LIBCPP_HAS_ASAN
+#elif defined(_LIBCPP_HAS_NO_ASAN)
+#define FOLLY_ASAN_ANNOTATE_CONTIGUOUS_CONTAINER 0
+#elif __has_feature(address_sanitizer)
+#define FOLLY_ASAN_ANNOTATE_CONTIGUOUS_CONTAINER 1
+#else
+#define FOLLY_ASAN_ANNOTATE_CONTIGUOUS_CONTAINER 0
+#endif
+
+#if FOLLY_ASAN_ANNOTATE_CONTIGUOUS_CONTAINER
   __sanitizer_annotate_contiguous_container(
       v.data(), v.data() + v.capacity(), v.data() + s, v.data() + n);
 #endif
@@ -354,41 +464,19 @@ void unsafeVectorSetLargerSize(std::vector<T>& v, std::size_t n) {
 #elif defined(_GLIBCXX_VECTOR)
 // libstdc++
 
-template <typename T, typename Alloc>
-struct std_vector_layout_impl {
-  static_assert(!std::is_same<T, bool>::value, "bad instance");
-  template <typename A>
-  using alloc_traits_t = typename __gnu_cxx::__alloc_traits<A>;
-  using allocator_type = Alloc;
-  using allocator_traits = alloc_traits_t<allocator_type>;
-  using rebound_allocator_type =
-      typename allocator_traits::template rebind<T>::other;
-  using rebound_allocator_traits = alloc_traits_t<rebound_allocator_type>;
-  using pointer = typename rebound_allocator_traits::pointer;
-
-  struct impl_type : rebound_allocator_type {
-    pointer _M_start;
-    pointer _M_finish;
-    pointer _M_end_of_storage;
-  };
-};
-template <typename T, typename Alloc = std::allocator<T>>
-struct std_vector_layout : std_vector_layout_impl<T, Alloc>::impl_type {
-  using pointer = typename std_vector_layout_impl<T, Alloc>::pointer;
+// std::vector<T>::_M_impl is protected, so a derived class may access it
+// through any std::vector<T>.
+template <typename T>
+struct UnsafeVectorSetLargerSize : std::vector<T> {
+  static void apply(std::vector<T>& v, std::size_t n) {
+    // v._M_impl._M_finish += (n - v.size());
+    (v.*&UnsafeVectorSetLargerSize::_M_impl)._M_finish += (n - v.size());
+  }
 };
 
 template <typename T>
 void unsafeVectorSetLargerSize(std::vector<T>& v, std::size_t n) {
-  using real = std::vector<T>;
-  using fake = std_vector_layout<T>;
-  using pointer = typename fake::pointer;
-  static_assert(sizeof(fake) == sizeof(real), "mismatch");
-  static_assert(alignof(fake) == alignof(real), "mismatch");
-
-  auto const l = reinterpret_cast<unsigned char*>(&v);
-
-  auto& e = *reinterpret_cast<pointer*>(l + offsetof(fake, _M_finish));
-  e += (n - v.size());
+  UnsafeVectorSetLargerSize<T>::apply(v, n);
 }
 
 #define FOLLY_DECLARE_VECTOR_RESIZE_WITHOUT_INIT(TYPE)
@@ -419,7 +507,9 @@ struct MakeUnsafeVectorSetLargerSize : std::vector<T> {
     // v._Mypair._Myval2._Mylast += (n - v.size());
     const std::size_t n0 = v.size();
     ((v.*Ptr_Mypair).*Ptr_Myval2).*Ptr_Mylast += (n - n0);
-#if _MSC_VER >= 1930 && defined(_INSERT_VECTOR_ANNOTATION)
+#if _MSC_VER >= 1932 && defined(_INSERT_VECTOR_ANNOTATION)
+    // Visual Studio 2022 17.2 to 17.5 declare the two names below in std
+    using namespace std;
     if (_Asan_vector_should_annotate)
       __sanitizer_annotate_contiguous_container(&v[0], &v[0] + v.capacity(),
           &v[0] + n0, &v[0] + n);
