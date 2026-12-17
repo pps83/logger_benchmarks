@@ -5,6 +5,8 @@
 #include "quill/Frontend.h"
 #include "quill/GlobalState.h"
 #include "quill/LogMacros.h"
+#include "quill/backend/BackendManager.h"
+#include "quill/core/ThreadContextManager.h"
 #include "quill/sinks/FileSink.h"
 
 #include <atomic>

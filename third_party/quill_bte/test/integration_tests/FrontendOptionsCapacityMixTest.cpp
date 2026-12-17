@@ -3,6 +3,7 @@
 #include "quill/Backend.h"
 #include "quill/Frontend.h"
 #include "quill/LogMacros.h"
+#include "quill/core/ThreadContextManager.h"
 #include "quill/sinks/NullSink.h"
 
 #include <cstddef>
@@ -35,6 +36,7 @@ void use_queue(QueueSizes sizes, QueueProbe* probe)
   if (probe)
   {
     probe->capacity = queue.producer_capacity();
+#if !defined(QUILL_NO_EXCEPTIONS)
     try
     {
       probe->reserved = queue.prepare_write(16 * KiB) != nullptr;
@@ -43,6 +45,7 @@ void use_queue(QueueSizes sizes, QueueProbe* probe)
     {
       probe->reserved = false;
     }
+#endif
   }
 }
 
@@ -112,7 +115,9 @@ TEST_CASE("a_queue_has_the_sizes_of_the_thread_that_uses_it")
       wait_until_reclaimed();
 
       REQUIRE_EQ(probe.capacity, c.asked.initial);
+#if !defined(QUILL_NO_EXCEPTIONS)
       REQUIRE_EQ(probe.reserved, c.reserved);
+#endif
     }
   }
 

@@ -3,7 +3,9 @@
 #include "quill/Backend.h"
 #include "quill/Frontend.h"
 #include "quill/LogMacros.h"
+#include "quill/core/BoundedSPSCQueue.h"
 #include "quill/core/Rdtsc.h"
+#include "quill/core/ThreadContextManager.h"
 #include "quill/sinks/Sink.h"
 
 #include <cstdint>
