@@ -11,6 +11,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <thread>
@@ -69,9 +70,14 @@ TEST_CASE("global_state_writes_every_message_and_frees_quill")
   }
 
   log_messages(logger, "main");
+  auto const& main_context =
+    detail::FrontendThreadState::thread_context[static_cast<size_t>(FrontendOptions::queue_type)];
+  CHECK(main_context != nullptr);
 
   // No flush before: destroying the global state writes everything still queued
   global_state.reset();
+  CHECK(main_context == nullptr);
+  CHECK(detail::FrontendThreadState::released);
   REQUIRE(detail::BackendManager::instance_ptr().load() == nullptr);
   REQUIRE(detail::LoggerManager::instance_ptr().load() == nullptr);
   REQUIRE(detail::ThreadContextManager::instance_ptr().load() == nullptr);

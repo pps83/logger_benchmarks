@@ -26,6 +26,10 @@
   #endif
 #endif
 
+#if !defined(_WIN32)
+  #include <signal.h>
+#endif
+
 QUILL_BEGIN_NAMESPACE
 
 /** Forward Declarations **/
@@ -53,11 +57,77 @@ inline void backend_options_default_error_notifier(std::string const& error_mess
 
 inline bool backend_options_default_check_printable_char(char c) noexcept
 {
-  return (c >= ' ' && c <= '~') || (c == '\n') || (c == '\t') || (c == '\r');
+  return (c >= ' ' && c <= '~') || (static_cast<unsigned char>(c) >= 0x80) || (c == '\n') ||
+    (c == '\t') || (c == '\r');
+}
+
+/**
+ * Every signal except those that the thread causes itself, e.g. SIGSEGV or SIGPIPE, and SIGPROF,
+ * see BackendOptions::blocked_signals
+ */
+inline std::vector<int> backend_options_default_blocked_signals()
+{
+  std::vector<int> blocked_signals;
+
+#if !defined(_WIN32)
+  sigset_t signals;
+  sigfillset(&signals);
+  sigdelset(&signals, SIGSEGV);
+  sigdelset(&signals, SIGFPE);
+  sigdelset(&signals, SIGILL);
+  #if defined(SIGBUS)
+  sigdelset(&signals, SIGBUS);
+  #endif
+  #if defined(SIGTRAP)
+  sigdelset(&signals, SIGTRAP);
+  #endif
+  #if defined(SIGSYS)
+  sigdelset(&signals, SIGSYS);
+  #endif
+  sigdelset(&signals, SIGPIPE);
+  #if defined(SIGXFSZ)
+  sigdelset(&signals, SIGXFSZ);
+  #endif
+  #if defined(SIGPROF)
+  sigdelset(&signals, SIGPROF);
+  #endif
+
+  int max_signal{NSIG - 1};
+  #if defined(SIGRTMAX)
+  // NSIG leaves out the real-time signals on some platforms, e.g. FreeBSD
+  if (SIGRTMAX > max_signal)
+  {
+    max_signal = SIGRTMAX;
+  }
+  #endif
+
+  for (int signal_number = 1; signal_number <= max_signal; ++signal_number)
+  {
+    if (sigismember(&signals, signal_number) == 1)
+    {
+      blocked_signals.push_back(signal_number);
+    }
+  }
+#endif
+
+  return blocked_signals;
 }
 } // namespace detail
 
 QUILL_BEGIN_EXPORT
+
+/**
+ * The text of PatternFormatter's `%(mdc)`: prefix, then each field as its key, key_value_separator
+ * and value, with field_separator between fields, then suffix. Each string is written as it is and
+ * can be empty. The defaults render " [request_id: 42, user: alice]".
+ */
+struct MdcFormat
+{
+  std::string prefix{" ["};
+  std::string key_value_separator{": "};
+  std::string field_separator{", "};
+  std::string suffix{"]"};
+};
 
 /**
  * @brief Configuration options for the backend.
@@ -129,8 +199,9 @@ struct BackendOptions
    * Reaching this soft limit starts batch processing, so a busy frontend does not delay events
    * that are already buffered. A batch can continue on subsequent polls below the soft limit.
    *
-   * Each read takes up to a full frontend queue from each thread, so the buffered transit events
-   * can be many more than transit_events_soft_limit.
+   * An ordinary scan reads up to one queue capacity per thread, finishing the last record.
+   * The number of buffered events can therefore exceed transit_events_soft_limit. After a read
+   * of only MDC updates, a recheck can span several queue nodes to find the first event.
    *
    * @note This number represents a limit across the messages received from ALL frontend threads.
    *       It does not need to be a power of two. A value of zero is normalized to one.
@@ -155,41 +226,35 @@ struct BackendOptions
   size_t transit_events_hard_limit = 16'384;
 
   /**
-   * The backend iterates through all frontend lock-free queues and pops all messages from each
-   * queue. It then buffers and logs the message with the lowest timestamp among them.
+   * The backend reads each thread's queue and selects the buffered record with the lowest
+   * timestamp. While it reads one queue, another thread can publish an earlier record to
+   * a queue the backend has already checked.
    *
-   * Each frontend lock-free queue corresponds to a thread, and when multiple frontend threads are
-   * pushing logs simultaneously, it is possible to read a timestamp from the last queue in the
-   * iteration but miss that timestamp when the first queue was read because it was not available at
-   * that time.
+   * With a nonzero grace period, the backend samples wall time before scanning the queues.
+   * It subtracts the grace period, in microseconds, to get a cutoff. Newer records wait in
+   * their queues to give earlier records time to arrive.
    *
-   * When this option is set to a non-zero value, the backend takes a timestamp (`now()`) before
-   * reading the queues. It uses that timestamp to ensure that each log message's timestamp from the
-   * frontend queues is less than or equal to the stored `now()` timestamp minus the specified grace
-   * period, reducing the chance of processing events out of timestamp order.
-   *
-   * Messages that fail the above check remain in the lock-free queue. They are checked again in the
-   * next iteration. The timestamp check is performed with microsecond precision. If a queue head
-   * stays ahead of the cutoff (for example after a backward wall-clock correction), the check
-   * stops deferring it once one grace period of steady time has elapsed since its first observation.
+   * The backend checks deferred records again on the next poll. If a queue head stays ahead
+   * of the cutoff, it becomes eligible after one grace period of steady time from its first
+   * observation. In a single-event poll, it still waits if the earliest deferred queue head
+   * precedes it by at most one grace period. A larger backward clock step can reorder
+   * closely timed records.
    *
    * When a poll finds nothing to write because the records in the queues wait for the grace
-   * period, the backend thread sleeps for the grace period, or for `sleep_duration` if that is
-   * shorter, before it checks the queues again. With a `sleep_duration` of 0 it checks them again
-   * without a pause. A poll that finds older records writes them instead, so a record can wait in
-   * one queue while the backend writes a backlog from another.
+   * period, and no MDC read needs to continue, the backend thread sleeps for the grace period, or
+   * for `sleep_duration` if that is shorter, before it checks the queues again. When the grace
+   * period stops a batch, the next poll first tries a single event and sleeps only if that event
+   * waits as well. With a `sleep_duration` of 0 it checks them again without a pause. A poll that
+   * finds older records writes them instead, so a record can wait in one queue while the backend
+   * writes a backlog from another.
    *
-   * The grace period is not applied while `Backend::stop()` drains the queues, nor to the records
-   * of user clocks that return `TimestampType::EpochNanoseconds`, which keep their own timeline.
+   * The backend skips the grace period when draining for shutdown or a signal handler.
+   * User clocks that return `TimestampType::EpochNanoseconds` keep their own timeline and
+   * always bypass the grace period.
    *
    * The frontend timestamps a record after reserving queue space and encoding its arguments.
-   * If the frontend thread is preempted between that clock read and the queue commit, the
-   * backend may have already written newer records by the time the delayed record arrives.
-   *
-   * Setting this option to a non-zero value causes a minor delay in reading messages from the
-   * lock-free queues and protects timestamp ordering within the configured grace window. It does
-   * not guarantee ordering if a frontend thread is delayed longer than the grace period between
-   * reading the clock and committing the record.
+   * If the thread is preempted for longer than the grace period between that clock read and
+   * the queue commit, the backend may have already written newer records.
    *
    * If regular output records arrive out of timestamp order, `error_notifier` suggests a larger
    * grace period based on the observed difference. Another message is emitted only when the
@@ -399,6 +464,10 @@ struct BackendOptions
    * non-printable characters from the log file. Any non-printable characters are converted to their
    * equivalent hex value.
    *
+   * By default printable ASCII, `\n`, `\t`, `\r` and the bytes from 0x80, e.g. UTF-8 text, are
+   * written as they are. The other ASCII control characters, e.g. the ESC of a terminal escape
+   * sequence, and DEL are escaped.
+   *
    * The check runs when the statement has a string, character or custom-formatted argument.
    *
    * You can customize this callback to define your own range of printable characters if needed.
@@ -432,23 +501,47 @@ struct BackendOptions
     "T3", "T2", "T1", "D", "I", "N", "W", "E", "C", "BT", "_"};
 
   /**
-   * Format string used when rendering PatternFormatter's `%(mdc)`.
-   *
-   * The string must contain exactly two "{}" placeholders. The text is split into four parts:
-   * - prefix: everything before the first "{}"
-   * - key-value separator: between the first and second "{}"
-   * - field separator: between the second "{}" and the last character
-   * - suffix: the last character
-   *
-   * For example, the default " [{}: {}, ]" renders:
-   *   " [request_id: 42, user: alice]"
-   *
-   * When no MDC is set, %(mdc) expands to an empty string.
-   *
-   * Invalid patterns are rejected with QuillError during backend initialization.
-   * Restarting the backend applies the supplied pattern to existing MDC fields as well.
+   * The text of PatternFormatter's `%(mdc)`, see MdcFormat. When no MDC is set, %(mdc) expands to
+   * an empty string. Restarting the backend applies the new format to existing MDC fields as well.
    */
-  std::string mdc_format_pattern = " [{}: {}, ]";
+  // Not `mdc_format{}`, on which nvcc 12.0 crashes in the default argument `BackendOptions{}`
+  MdcFormat mdc_format = MdcFormat{};
+
+  /**
+   * The logger whose sinks receive the messages of signal handlers, e.g. "Received signal:
+   * SIGTERM": the messages of the built-in handler, and of Backend::flush_from_signal_handler(),
+   * Backend::flush_from_exception_filter() and Backend::flush_from_console_handler(), which an
+   * application handler can call. If the name is empty, the backend selects the first valid logger
+   * that passes signal_handler_excluded_logger_substrings. If the named logger does not exist or is
+   * being removed, it reports that through error_notifier and selects the first valid logger.
+   */
+  std::string signal_handler_logger_name{};
+
+  /**
+   * Automatic selection of the logger of the signal handler messages skips loggers whose names
+   * contain any of these substrings. It always skips the loggers of CsvWriter, BinaryWriter and
+   * PcapWriter. If no logger qualifies, the backend still flushes the sinks without writing the
+   * messages.
+   */
+  std::vector<std::string> signal_handler_excluded_logger_substrings{};
+
+  /**
+   * POSIX only. The signals that the backend thread blocks, in addition to those blocked on the
+   * thread that calls Backend::start(), which it inherits.
+   *
+   * The default blocks every signal except SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGTRAP and SIGSYS,
+   * whose handlers run on the thread that causes them, SIGPIPE and SIGXFSZ, which a sink writing to
+   * a closed pipe or past the file size limit raises on the backend thread, and SIGPROF, with which
+   * profilers sample it. A signal sent to the process, e.g. SIGTERM, then runs its handler on
+   * another thread, which can wait for the backend, see Backend::flush_from_signal_handler().
+   *
+   * Processes started from the backend thread, e.g. by a FileEventNotifier callback, inherit these
+   * signals as blocked. An empty list leaves the backend thread with the signals it inherits.
+   * Ignored on Windows, which has no signal masks, and by ManualBackendWorker, which runs on a
+   * thread of the application.
+   */
+  // Not a braced initializer, which the nvcc of CUDA 12.0 rejects
+  std::vector<int> blocked_signals = detail::backend_options_default_blocked_signals();
 
   /**
    * Enables a runtime check to detect multiple instances of the backend singleton.

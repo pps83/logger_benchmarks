@@ -42,7 +42,7 @@ logger existed and the Quill pointer is still null.
 |---|---|
 | `trace`, `debug`, `info`, `warn`, `err`, `critical`, `off` | `LogLevel::TraceL1`, `Debug`, `Info`, `Warning`, `Error`, `Critical`, `None` (Quill adds `TraceL2`, `TraceL3`, `Notice`) |
 | `logger->set_level(level)`, `logger->level()` | `logger->set_log_level(level)`, `logger->get_log_level()` |
-| `spdlog::set_level(level)` | `for (quill::Logger* l : quill::Frontend::get_all_loggers()) { l->set_log_level(level); }`, skipping the writers' loggers (names starting with `__csv__` or `__binary__`), and that level on each logger created later |
+| `spdlog::set_level(level)` | `for (quill::Logger* l : quill::Frontend::get_all_loggers()) { l->set_log_level(level); }`, skipping the writers' loggers (names starting with `__csv__` or `__binary__`), and that level on each logger created later; with several `FrontendOptions` types, repeat it with the `FrontendImpl` of each |
 | `sink->set_level(level)` | `sink->set_log_level_filter(level)` |
 | `spdlog::level::from_str(text)` | `quill::log_level_from_string(text)`: accepts `warn` and `err`; map `trace` to `tracel1` and `off` to `none` first, it throws otherwise |
 | `spdlog::cfg::load_env_levels()` with `SPDLOG_LEVEL=debug` | built in: `QUILL_LOG_LEVEL=debug`, one level for all loggers |
@@ -66,7 +66,7 @@ which it keeps; or accept that those statements can now be enabled at run time.
 | `spdlog::default_logger()`, `spdlog::set_default_logger(l)` | the project's own pointer |
 | `logger->clone("other")` | `Frontend::create_or_get_logger("other", logger)`: same sinks, pattern and clock; copy the level with `set_log_level(logger->get_log_level())` |
 | `logger->name()` | `logger->get_logger_name()` |
-| `spdlog::apply_all(fn)` | a loop over `quill::Frontend::get_all_loggers()`, skipping the writers' loggers (names starting with `__csv__` or `__binary__`) |
+| `spdlog::apply_all(fn)` | the loop of `spdlog::set_level` above, calling `fn` |
 | `spdlog::drop("name")`, `spdlog::drop_all()` | `quill::Frontend::remove_logger(logger)`; no thread may use the pointer afterwards |
 | `logger->sinks().push_back(sink)` | not possible: create the logger with all its sinks, or remove and recreate it |
 
@@ -230,7 +230,7 @@ void log_peer(quill::Logger* logger, Endpoint const& peer) { LOG_INFO(logger, "p
 
 | spdlog | Quill |
 |---|---|
-| `find_package(spdlog REQUIRED)`, `spdlog::spdlog`, `spdlog::spdlog_header_only` | `find_package(quill 14 REQUIRED)`, `quill::quill` |
+| `find_package(spdlog REQUIRED)`, `spdlog::spdlog`, `spdlog::spdlog_header_only` | `find_package(quill 15 REQUIRED)`, `quill::quill` |
 | `SPDLOG_COMPILED_LIB`, `SPDLOG_HEADER_ONLY`, `SPDLOG_FMT_EXTERNAL`, `SPDLOG_USE_STD_FORMAT` | none: header-only, {fmt} bundled as `fmtquill` |
 | `SPDLOG_NO_EXCEPTIONS`, `SPDLOG_ACTIVE_LEVEL` | `QUILL_NO_EXCEPTIONS`, `QUILL_COMPILE_ACTIVE_LOG_LEVEL` |
 | `SPDLOG_WCHAR_TO_UTF8_SUPPORT`, `SPDLOG_WCHAR_FILENAMES` | `quill/std/WideString.h` ([types.md](types.md)); a `std::filesystem::path` file name ([output.md](output.md)) |

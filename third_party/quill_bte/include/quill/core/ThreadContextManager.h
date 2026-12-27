@@ -10,7 +10,6 @@
 #include "quill/core/BoundedSPSCQueue.h"
 #include "quill/core/Common.h"
 #include "quill/core/InlinedVector.h"
-#include "quill/core/QuillError.h"
 #include "quill/core/Spinlock.h"
 #include "quill/core/UnboundedSPSCQueue.h"
 
@@ -59,7 +58,8 @@ QUILL_NODISCARD QUILL_EXPORT QUILL_ATTRIBUTE_USED extern uint32_t get_thread_id(
 
 /**
  * Non-template implementation that owns the thread local context. This ensures that when building
- * with shared libraries, the thread-local context is shared across all shared libraries
+ * with shared libraries, the thread-local context is shared across all shared libraries.
+ * Throws QuillError if `frontend_options` differ from the values the context was created with
  */
 QUILL_NODISCARD QUILL_EXPORT QUILL_ATTRIBUTE_USED extern ThreadContext* get_scoped_thread_context_impl(
   FrontendOptionsValues const& frontend_options);
@@ -95,6 +95,7 @@ public:
                 bool prefault_queue = true, uint32_t numa_node = no_numa_node)
     : _initial_queue_capacity(next_power_of_two(initial_queue_capacity)),
       _queue_type(queue_type),
+      _huge_pages_policy(huge_pages_policy),
       _numa_node(numa_node)
   {
     if (has_unbounded_queue_type())
@@ -208,6 +209,12 @@ public:
   {
     return _spsc_queue_union;
   }
+
+  /***/
+  QUILL_NODISCARD QueueType queue_type() const noexcept { return _queue_type; }
+
+  /***/
+  QUILL_NODISCARD HugePagesPolicy huge_pages_policy() const noexcept { return _huge_pages_policy; }
 
   /***/
   QUILL_NODISCARD std::string_view thread_id() const noexcept { return _thread_id; }
@@ -325,11 +332,11 @@ private:
   std::shared_ptr<BackendMdcState> _backend_mdc_state; /**< backend-owned MDC state. shared_ptr keeps the forward declaration lightweight */
   uint64_t _timestamp_ordering_grace_deadline{0}; /**< backend-owned deadline for the current queue head */
   void* _compact_queue_state{nullptr}; /**< backend-owned, see compact_queue_state() */
-  size_t _logger_removal_target{0}; /**< backend-owned, see BackendWorker::_start_logger_removal() */
-  size_t _flush_all_target{0}; /**< backend-owned, see BackendWorker::_start_flush_all() */
+  size_t _marked_records_target{0}; /**< backend-owned, see BackendWorker::_mark_logged_records() */
   bool _seen_by_backend{false}; /**< the backend listed it since its thread took it; written by both, ordered by the manager's lock */
   size_t const _initial_queue_capacity;
   QueueType _queue_type;
+  HugePagesPolicy _huge_pages_policy;
   uint32_t const _numa_node;
   bool _last_event_larger_than_queue{false}; /**< frontend only, see drop_event_if_larger_than_queue() */
   std::atomic<bool> _valid{true}; /**< is this context valid, set by the frontend, read by the backend thread */
@@ -338,8 +345,8 @@ private:
 };
 
 /**
- * The FrontendOptions values of a thread queue or a logger. They must be the same throughout the
- * application, because each thread owns one queue, created with the options of its first use.
+ * The FrontendOptions values of a thread's queue. Each thread owns one queue, created with the
+ * options of its first use, so every later use on that thread must have the same values.
  * clock_type is not compared: it is a type, and each logger reads its own clock.
  */
 struct FrontendOptionsValues
@@ -368,13 +375,14 @@ struct FrontendOptionsValues
 
   /**
    * Whether a logger with these options can write to a queue made with the other ones. The
-   * capacities only size a thread's queue when it is made, so they may differ from thread to thread.
+   * capacities only size a thread's queue when it is made, so they may differ from the logger's.
    */
   QUILL_NODISCARD bool can_share_queues_with(FrontendOptionsValues const& other) const noexcept
   {
     return (blocking_queue_retry_interval_ns == other.blocking_queue_retry_interval_ns) &&
       (queue_type == other.queue_type) && (huge_pages_policy == other.huge_pages_policy) &&
-      (enable_immediate_flush == other.enable_immediate_flush);
+      (enable_immediate_flush == other.enable_immediate_flush) &&
+      (check_runtime_log_level == other.check_runtime_log_level);
   }
 
   size_t initial_queue_capacity;
@@ -662,52 +670,19 @@ public:
     }
   }
 
-  /**
-   * Selects the application's FrontendOptions on first use, or checks them against that choice.
-   * Matching and claiming happen in one step so two threads cannot select different options.
-   * The first claim stands even if the queue or logger it was made for then fails to be created:
-   * mixing FrontendOptions is unsupported, so this only rejects a later, different choice.
-   * @param for_queue the options a thread's queue is made with, whose capacities may differ
-   * @return false if `frontend_options` differ from the FrontendOptions already in use
-   */
-  QUILL_NODISCARD bool claim_frontend_options(FrontendOptionsValues const& frontend_options,
-                                              bool for_queue = false) noexcept
-  {
-    // The options never change once claimed, so every later check reads them without the lock
-    if (QUILL_LIKELY(_frontend_options_set.load(std::memory_order_acquire)))
-    {
-      return _matches_frontend_options(frontend_options, for_queue);
-    }
-
-    LockGuard const lock{_spinlock};
-
-    if (!_frontend_options_set.load(std::memory_order_relaxed))
-    {
-      _frontend_options = frontend_options;
-      _frontend_options_set.store(true, std::memory_order_release);
-      return true;
-    }
-
-    return _matches_frontend_options(frontend_options, for_queue);
-  }
-
 private:
-  /***/
-  QUILL_NODISCARD bool _matches_frontend_options(FrontendOptionsValues const& frontend_options, bool for_queue) const noexcept
-  {
-    return for_queue ? _frontend_options.can_share_queues_with(frontend_options)
-                     : (_frontend_options == frontend_options);
-  }
-
   /**
    * Whether the context's queue is the one a thread with these options would make: in the memory of
-   * its node and with its starting capacity. The capacity it may grow to is the thread's own
+   * its node, with its starting capacity, and of the type and in the pages of its FrontendOptions,
+   * which can differ from thread to thread. The capacity it may grow to is the thread's own
    */
   QUILL_NODISCARD static bool _has_queue_for(ThreadContext const& thread_context,
                                              FrontendOptionsValues const& frontend_options) noexcept
   {
     return (thread_context.numa_node() == frontend_options.numa_node) &&
-      (thread_context.initial_queue_capacity() == next_power_of_two(frontend_options.initial_queue_capacity));
+      (thread_context.initial_queue_capacity() == next_power_of_two(frontend_options.initial_queue_capacity)) &&
+      (thread_context.queue_type() == frontend_options.queue_type) &&
+      (thread_context.huge_pages_policy() == frontend_options.huge_pages_policy);
   }
 
   /** Under the lock: whether a pooled context has the queue that a thread with these options needs */
@@ -745,40 +720,29 @@ private:
   std::vector<std::shared_ptr<ThreadContext>> _thread_contexts; /**< The registered contexts */
   std::vector<std::shared_ptr<ThreadContext>> _pooled_thread_contexts; /**< For new threads */
   FrontendOptionsValues _pool_frontend_options{}; /**< Last acquired context's options */
-  FrontendOptionsValues _frontend_options{}; /**< Claimed by the first queue or logger */
   Spinlock _spinlock; /**< Protect access when register contexts or removing contexts */
-  std::atomic<bool> _frontend_options_set{false}; /**< _frontend_options is immutable once this is set */
   std::atomic<bool> _new_thread_context_flag{false};
   std::atomic<bool> _spare_thread_context_wanted{false};
   std::atomic<uint32_t> _invalid_thread_context_count{0};
 };
 
 /**
- * Every user of a thread's queue reads it as the queue type of its own FrontendOptions.
- * @param for_queue the options a thread's queue is made with, whose capacities may differ
- * @throws QuillError if `frontend_options` differ from the ones the application already uses
- */
-inline void check_frontend_options(FrontendOptionsValues const& frontend_options, bool for_queue = false)
-{
-  if (QUILL_UNLIKELY(!ThreadContextManager::instance().claim_frontend_options(frontend_options, for_queue)))
-  {
-    QUILL_THROW(
-      QuillError{"FrontendOptions differ from the ones used by the rest of the application. "
-                 "Use one FrontendOptions specialization throughout the application."});
-  }
-}
-
-/**
  * The calling thread's context as the frontend caches it, and whether the thread already released
- * it at its exit: a log from a later thread_local destructor is then refused
+ * it at its exit: a log from a later thread_local destructor is then refused. The context is
+ * cached under the type of its queue, so that a logger of another queue type does not find it and
+ * asks get_local_thread_context(), which refuses it
  */
 struct FrontendThreadState
 {
-  static inline QUILL_THREAD_LOCAL ThreadContext* thread_context = nullptr;
+  static inline QUILL_THREAD_LOCAL ThreadContext* thread_context[4] = {nullptr, nullptr, nullptr, nullptr};
   static inline QUILL_THREAD_LOCAL bool released = false;
 };
 
-/***/
+/**
+ * @return the context of the calling thread. Its queue is created with TFrontendOptions on the
+ * thread's first use
+ * @throws QuillError if the thread's queue was created with other FrontendOptions values
+ */
 template <typename TFrontendOptions>
 QUILL_NODISCARD QUILL_ATTRIBUTE_HOT ThreadContext* get_local_thread_context()
 {
@@ -788,24 +752,6 @@ QUILL_NODISCARD QUILL_ATTRIBUTE_HOT ThreadContext* get_local_thread_context()
 
   constexpr FrontendOptionsValues frontend_options = FrontendOptionsValues::of<TFrontendOptions>();
   return get_scoped_thread_context_impl(frontend_options);
-}
-
-/**
- * Like get_local_thread_context(), for cold callers such as Frontend::preallocate() that may run
- * after this thread's queue was created with other FrontendOptions.
- * @throws QuillError if TFrontendOptions differ from the ones the application already uses
- */
-template <typename TFrontendOptions>
-QUILL_NODISCARD QUILL_ATTRIBUTE_COLD ThreadContext* get_checked_local_thread_context()
-{
-  // A successful claim lasts for the process lifetime, including backend restarts.
-  static bool const checked = []
-  {
-    check_frontend_options(FrontendOptionsValues::of<TFrontendOptions>());
-    return true;
-  }();
-  (void)checked;
-  return get_local_thread_context<TFrontendOptions>();
 }
 
 #if defined(_WIN32) && defined(_MSC_VER) && !defined(__GNUC__)

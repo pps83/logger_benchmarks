@@ -111,7 +111,8 @@ class StreamSink : public Sink
 public:
   /**
    * @brief Constructor for StreamSink
-   * @param stream The stream type (stdout, stderr, or file)
+   * @param stream The stream type (stdout, stderr, or file). With `file`, a label that
+   *        get_filename() returns as it is: it selects no stream and no directory is created for it
    * @param override_pattern_formatter_options override the logger pattern formatter
    * @param file Already-open FILE* owned by the caller; this sink does not open or close it
    * @param file_event_notifier Notifies on file events
@@ -132,7 +133,8 @@ public:
    */
   QUILL_ATTRIBUTE_COLD explicit StreamSink(
     fs::path stream, FILE* file = nullptr,
-    std::optional<PatternFormatterOptions> const& override_pattern_formatter_options = std::nullopt,
+    // {} rather than std::nullopt, on which nvcc 12.0 crashes in C++20
+    std::optional<PatternFormatterOptions> const& override_pattern_formatter_options = {},
     FileEventNotifier file_event_notifier = FileEventNotifier{}, bool stream_is_unbuffered = false)
     : Sink(override_pattern_formatter_options),
       _filename(std::move(stream)),
@@ -140,6 +142,12 @@ public:
       _file_event_notifier(std::move(file_event_notifier)),
       _stream_is_unbuffered(stream_is_unbuffered)
   {
+    if (_file)
+    {
+      // The caller's stream, whose label is neither a stream name nor a path
+      return;
+    }
+
     // reserve stdout and stderr as filenames
     if (_filename == std::string{"stdout"})
     {
@@ -195,7 +203,7 @@ public:
 
   /**
    * @brief Returns the name of the file
-   * @return The name of the file
+   * @return The name of the file, or the label of a caller-owned stream
    */
   QUILL_NODISCARD virtual fs::path const& get_filename() const noexcept { return _filename; }
 
@@ -416,6 +424,24 @@ protected:
       QUILL_THROW_OR_RETURN_VALUE(QuillError{std::string{"fflush failed errno: "} + std::to_string(saved_errno) +
                                              " error: " + std::strerror(saved_errno)},
                                   false);
+    }
+
+#if defined(_WIN32)
+    // The standard streams are written with WriteFile, so their error indicator can only be set
+    // by other writers, e.g. in a process without a console
+    bool const check_error_indicator = (_file != stdout) && (_file != stderr);
+#else
+    bool const check_error_indicator = true;
+#endif
+
+    if (QUILL_UNLIKELY(check_error_indicator && (std::ferror(_file) != 0)))
+    {
+      // A line-buffered stream writes at the end of each line, and fwrite can still return the
+      // full count when that write fails. The bytes are gone, so fflush succeeds, and errno can
+      // belong to a later call. Another writer of the stream can also have set the indicator
+      std::clearerr(_file);
+      QUILL_THROW_OR_RETURN_VALUE(
+        QuillError{"The stream reported a write error, the output may be incomplete"}, false);
     }
 
     _write_occurred = false;

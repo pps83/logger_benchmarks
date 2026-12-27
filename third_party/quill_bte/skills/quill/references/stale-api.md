@@ -1,4 +1,4 @@
-# Old Quill APIs and their v14 form
+# Old Quill APIs and their v15 form
 
 Code recalled from memory or copied from an old answer is usually a left-hand form below: a removed
 name, a changed signature, or valid code that now behaves differently.
@@ -21,11 +21,11 @@ that those headers have it. `LOG_BINARY`, `BinaryWriter`, `PcapWriter`, `Memberw
 
 ## v1 to v3: the `quill::start()` API
 
-| Old | v14 |
+| Old | v15 |
 |---|---|
 | `#include "quill/Quill.h"`, linking `libquill` | `quill/Backend.h`, `quill/Frontend.h`, `quill/sinks/*.h` in the setup file, `quill/Logger.h` and `quill/LogMacros.h` where logging; header-only target `quill::quill` |
 | `quill::start();` | `quill::Backend::start();` |
-| `quill::start(true);` (signal handler) | `quill::Backend::start<quill::FrontendOptions>(quill::BackendOptions{}, quill::SignalHandlerOptions{});` |
+| `quill::start(true);` (signal handler) | `quill::Backend::start(quill::BackendOptions{}, quill::SignalHandlerOptions{});` |
 | `quill::Config cfg; quill::configure(cfg);` | `quill::BackendOptions` passed to `Backend::start()`; queue settings in a `FrontendOptions` type |
 | `cfg.backend_thread_sleep_duration`, `cfg.backend_thread_cpu_affinity`, `cfg.backend_thread_name` | `BackendOptions::sleep_duration`, `cpu_affinity` (a `std::vector<uint16_t>`), `thread_name` |
 | `cfg.default_handlers`, `quill::set_default_logger_handler(h)` | no default logger: pass sinks to `Frontend::create_or_get_logger` |
@@ -51,24 +51,28 @@ that those headers have it. `LOG_BINARY`, `BinaryWriter`, `PcapWriter`, `Memberw
 | `QUILL_FMT_EXTERNAL`, `fmt::formatter<T>` | {fmt} is always bundled: `fmtquill::formatter<T>` |
 | `QUILL_COPY_LOGGABLE`, `quill::copy_loggable<T>`, any type with `operator<<` | a formatter and a `quill::Codec<T>`: [types.md](types.md) |
 
-## v4 to v13: same shape, changed details
+## v4 to v14: same shape, changed details
 
 `Backend::start()` and `Frontend::create_or_get_logger()` exist since v4. "Since" is the version
 that introduced the right-hand form.
 
-| Old | Since | v14 |
+| Old | Since | v15 |
 |---|---|---|
 | `create_or_get_logger("n", sink, "%(time) ...", "%H:%M:%S", quill::Timezone::GmtTime)` | v7 | `create_or_get_logger("n", sink, quill::PatternFormatterOptions{"%(time) ...", "%H:%M:%S", quill::Timezone::GmtTime})` |
 | `..., pattern_options, quill::ClockSourceType::System)` | v14 | `..., pattern_options, quill::ClockSource::system())` |
 | `..., pattern_options, quill::ClockSourceType::User, &clock)` | v14 | `..., pattern_options, quill::ClockSource::custom(clock)` |
 | `uint64_t now() const override` in a user clock | v14 | `uint64_t now() const noexcept override` |
-| `quill::Backend::start_with_signal_handler<quill::FrontendOptions>()` | v7.3 | `quill::Backend::start<quill::FrontendOptions>(backend_options, quill::SignalHandlerOptions{})` |
+| `quill::Backend::start_with_signal_handler<quill::FrontendOptions>()`, `quill::Backend::start<quill::FrontendOptions>(backend_options, signal_handler_options)` | v15 | `quill::Backend::start(backend_options, quill::SignalHandlerOptions{})`; v7.3 to v14.1 need the `<quill::FrontendOptions>` form |
+| `quill::init_signal_handler<quill::FrontendOptions>()` on Windows | v15 | `quill::init_signal_handler()` |
+| `quill::SignalHandlerOptions::logger_name`, `excluded_logger_substrings` | v15 | `quill::BackendOptions::signal_handler_logger_name`, `signal_handler_excluded_logger_substrings` |
+| `quill::PatternFormatterOptions("%(message)", ...)` with parentheses in C++17 | v15 | `quill::PatternFormatterOptions{"%(message)", ...}`: an aggregate without a constructor |
+| `backend_options.mdc_format_pattern = " [{}={}, ]"` | v15 | `backend_options.mdc_format = {" [", "=", ", ", "]"}`: prefix, key/value separator, field separator, suffix |
 | `std::static_pointer_cast<quill::FileSink>(Frontend::create_or_get_sink<quill::FileSink>(...))` | v14 | no cast: `create_or_get_sink<T>` returns `std::shared_ptr<T>` |
 | `void write_log(MacroMetadata const*, uint64_t, std::string_view, ...)` or `write_log_message(...)` in a sink | v14 | `void write_log(quill::LogRecord const& record) override` |
 | `void flush_sink() override` | v14 | `void flush_sink(quill::SinkFlushReason) override` |
-| `bool filter(MacroMetadata const*, uint64_t, ...) noexcept` | v14 | `bool filter(quill::LogRecord const& record) noexcept override` |
+| `bool filter(MacroMetadata const*, uint64_t, ...) noexcept` | v14 | `bool filter(quill::LogRecord const& record) noexcept override`; since v15 without `noexcept` if it can throw |
 | `write_metric(MetricMetadata const*, ...)` | v14 | `void write_metric(quill::MetricRecord const& record) override` |
-| `std::initializer_list<std::pair<std::string_view, std::string_view>>` passed as `publish_dynamic_metric` labels | v14.2 | `std::initializer_list<quill::MetricLabelView>`; inline `{{"method", method}}` is unchanged |
+| `std::initializer_list<std::pair<std::string_view, std::string_view>>` passed as `publish_dynamic_metric` labels | v15 | `std::initializer_list<quill::MetricLabelView>`; inline `{{"method", method}}` is unchanged |
 | `generate_json_message(...)` with many parameters | v14 | `generate_json_message(quill::LogRecord const& record, char const* message_format)` |
 | `struct MyOptions { /* every member */ };` | v14 | `struct MyOptions : quill::FrontendOptions { /* only what changes */ };` |
 | `quill::loglevel_from_string("info")` | v14 | `quill::log_level_from_string("info")` |
@@ -87,6 +91,25 @@ that introduced the right-hand form.
 | `ArgSizeCalculator<T>`, `Encoder<T>`, `Decoder<T>` | v6 | one `quill::Codec<T>` |
 | `logger->should_log_message<level>()`, `%(log_level_id)` | v5 | `should_log_statement`, `%(log_level_short_code)` |
 | `BackendOptions::enable_strict_log_timestamp_order`, `QUILL_COMPILE_OUT_LOG_LEVEL` | v4.4, v4.2 | `log_timestamp_ordering_grace_period`, `QUILL_COMPILE_ACTIVE_LOG_LEVEL` |
+
+## Upgrading v14 to v15
+
+Apply the rows marked v15, then re-check behaviour that changed without a compile error: a logger
+set to `LogLevel::None` also stops its `LOG_BINARY` records and CSV rows, unless
+`FrontendOptions::check_runtime_log_level` is `false`; the loggers of `CsvWriter`, `BinaryWriter`
+and `PcapWriter` start at `LogLevel::Info`, `get_valid_logger()` no longer returns them, and code
+that logs to or sets the level of every logger of `get_all_loggers()` must skip their `__csv__` and
+`__binary__` names; every `Backend::start()` on POSIX blocks `BackendOptions::blocked_signals` on
+the backend thread; with `SignalHandlerOptions` the backend writes the signal message after the
+queued records, with its own timestamp and no MDC, a sink writing to a closed pipe or past the file
+size limit ends the program by `SIGPIPE` or `SIGXFSZ` unless the application ignores them, and on
+Windows Ctrl+C exits with status 0 only when the backend has a logger for the message; a rotating
+sink with rotation configured throws `QuillError` when its file name is a symbolic link; with
+`add_metadata_to_multi_line_logs`, the default, a multi-line message with named arguments gets the
+metadata on every line, unless the pattern has `%(named_args)`; a `StreamSink` given a `FILE*` keeps
+its first argument as a label, even `"stdout"`; UTF-8 in string arguments is written as it is, not
+as `\xNN`. The full list is the v15.0.0 section of
+[CHANGELOG.md](https://github.com/odygrd/quill/blob/master/CHANGELOG.md).
 
 ## Upgrading v13 to v14
 

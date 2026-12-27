@@ -20,6 +20,9 @@ LOGJ_INFO(logger, "request done", method, status); // the names are the argument
 - `fmtquill::arg("name", value)` is not loggable.
 - `LOGV_` and `LOGJ_` take up to 26 arguments and name each after its source text, so pass plain
   variables. Both have `_LIMIT`, `_LIMIT_AT`, `_LIMIT_EVERY_N`, `_TAGS` and `_DYNAMIC` forms.
+- `LOGJ_` with `config::port`, `*ptr` or `(x)` can make an invalid format string (a formatting
+  error, fatal with `QUILL_NO_EXCEPTIONS`); write `LOG_INFO(logger, "port {port}", config::port)`.
+  Members such as `request.id` work.
 
 ## Levels, rate limits, tags
 
@@ -58,7 +61,7 @@ logger->clear_mdc();
 - The fields belong to the calling thread, whichever logger sets them, and are not inherited by
   threads it starts. Clear them when a pooled thread finishes a request.
 - They print where the pattern has `%(mdc)`; the default pattern ends with it. Layout:
-  `BackendOptions::mdc_format_pattern`.
+  `BackendOptions::mdc_format`.
 
 ## Backtrace: recent statements, written when an error occurs
 

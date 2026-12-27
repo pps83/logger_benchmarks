@@ -1,4 +1,4 @@
-- [Unreleased](#unreleased)
+- [v15.0.0](#v1500)
 - [v14.1.0](#v1410)
 - [v14.0.0](#v1400)
 - [v13.1.0](#v1310)
@@ -106,41 +106,129 @@
 - [v1.1.0](#v110)
 - [v1.0.0](#v100)
 
-## Unreleased
+## v15.0.0
+
+### Breaking Changes
+
+- `Backend::start(BackendOptions, SignalHandlerOptions)` and, on Windows, `init_signal_handler()` no longer take the
+  `FrontendOptions` type as a template argument: remove `<quill::FrontendOptions>` from these calls.
+- `SignalHandlerOptions::logger_name` and `excluded_logger_substrings` moved to
+  `BackendOptions::signal_handler_logger_name` and `signal_handler_excluded_logger_substrings`, so they also apply to
+  an application's own signal handler. The excluded list now defaults to empty, as the loggers of `CsvWriter`,
+  `BinaryWriter` and `PcapWriter` are always skipped, and a name that matches no logger is reported through
+  `BackendOptions::error_notifier`.
+- `quill/Backend.h` no longer includes `quill/Logger.h` or `quill/core/FrontendOptions.h`: code that uses
+  `quill::Logger` or `quill::FrontendOptions` must include `quill/Logger.h` or `quill/Frontend.h`.
+- `Logger::publish_dynamic_metric()` takes its labels as `std::initializer_list<MetricLabelView>` instead of a list of
+  `std::pair`. Inline labels such as `{{"method", method}}` are unchanged.
+- `PatternFormatterOptions` is an aggregate without a constructor, so C++20 code can set any member by name, e.g.
+  `PatternFormatterOptions{.format_pattern = "%(message)", .source_location_path_strip_prefix = "src/"}`. In C++17,
+  construction with parentheses, `PatternFormatterOptions("%(message)")`, must use braces instead.
+- With `PatternFormatterOptions::add_metadata_to_multi_line_logs` (the default), a multi-line message with named
+  arguments, e.g. `{text}` instead of `{}`, now also repeats the metadata on each line, unless the pattern has
+  `%(named_args)`. Set it to `false` to write the metadata on the first line only.
+- A `StreamSink` constructed with a caller-owned `FILE*` keeps its first argument as a label, which `get_filename()`
+  returns as it is: `"stdout"` or `"stderr"` no longer replaces the caller's stream, and no directory is created for
+  a label such as `"group/child"`.
+- `BackendOptions::mdc_format_pattern` is replaced by `BackendOptions::mdc_format`, whose `prefix`,
+  `key_value_separator`, `field_separator` and `suffix` are written as they are and can be empty or longer than one
+  character: `mdc_format_pattern = " <{} = {} | >"` becomes `mdc_format = {" <", " = ", " | ", ">"}`.
+- The default `BackendOptions::check_printable_char` no longer escapes the bytes from 0x80, so UTF-8 text in string
+  arguments is written as it is, not as `\xNN`. To escape it again, set `check_printable_char` to
+  `[](char c) { return (c >= ' ' && c <= '~') || (c == '\n') || (c == '\t') || (c == '\r'); }`.
 
 ### API and Behaviour Changes
 
-- Setting a logger to `LogLevel::None` now also stops its binary records and CSV rows, and `LOG_BINARY` then
-  skips evaluating its data and size arguments. This applies with `FrontendOptions::check_runtime_log_level`
-  enabled, the default.
-- The loggers of `BinaryWriter` and `PcapWriter` are no longer created at `LogLevel::None`, and the logger of a
-  `CsvWriter` now starts at `LogLevel::Info` whatever `QUILL_LOG_LEVEL` sets. Code that logs text to, or sets the
-  level of, every logger returned by `Frontend::get_all_loggers()` must skip them (their names start with
-  `__binary__` or `__csv__`), or the text is written into the data file and `LogLevel::None` stops the writer.
-- `Frontend::get_valid_logger()` no longer picks the logger of a `CsvWriter`, `BinaryWriter` or `PcapWriter`.
-- `Logger::publish_dynamic_metric()` takes inline labels as `std::initializer_list<MetricLabelView>` instead of
-  `std::initializer_list<std::pair<std::string_view, std::string_view>>`, so `quill/Logger.h` no longer includes
-  `<utility>`.
+- Setting a logger to `LogLevel::None` now also stops its binary records and CSV rows, and `LOG_BINARY` then skips
+  evaluating its arguments, while `FrontendOptions::check_runtime_log_level` is enabled (the default).
+- The loggers of `CsvWriter`, `BinaryWriter` and `PcapWriter` now start at `LogLevel::Info`, whatever
+  `QUILL_LOG_LEVEL` sets, and `Frontend::get_valid_logger()` no longer returns them. Code that logs text to, or sets
+  the level of, every logger of `Frontend::get_all_loggers()` must skip them: their names start with `__csv__` or
+  `__binary__`.
+- With `SignalHandlerOptions`, the backend now writes the queued records and then the signal message, also when the
+  receiving thread never logged. The message has the backend's timestamp and no MDC.
+  ([#1042](https://github.com/odygrd/quill/issues/1042))
+- On POSIX, every `Backend::start()` now blocks the new `BackendOptions::blocked_signals` on the backend thread, by
+  default all signals except crash signals, `SIGPIPE`, `SIGXFSZ` and `SIGPROF`, so an application's own `SIGTERM`
+  handler runs on a thread that can wait for the backend. With `SignalHandlerOptions`, a sink writing to a closed
+  pipe or past the file size limit now ends the program by `SIGPIPE` or `SIGXFSZ` unless the application ignores
+  them.
+- On Windows with `SignalHandlerOptions`, Ctrl+C and Ctrl+Break exit with status 0 only when the backend has a logger
+  for the signal handler messages, and otherwise pass the event to the next console handler after the flush.
+- A `RotatingFileSink`, `RotatingJsonFileSink` or other `RotatingSink` with rotation configured throws `QuillError`
+  when its file name is a symbolic link, which a rotation renamed instead of the file.
+- `Filter::filter()` is no longer `noexcept`, so a filter that throws, e.g. while parsing the message, no longer ends
+  the program: the exception is reported through `BackendOptions::error_notifier` and that sink skips the record.
+  Remove `noexcept` from an override that can throw, as an exception that leaves it still ends the program.
 
 ### New Features
 
-- Set `FrontendOptions::check_runtime_log_level` to `false` when `QUILL_COMPILE_ACTIVE_LOG_LEVEL` alone decides
-  which log statements run: `LOG_INFO`, `LOG_DEBUG` and the other named macros, and binary writes, then skip the
-  logger's log level check. `LOG_DYNAMIC`, `LOG_BACKTRACE` and the functions of `quill/LogFunctions.h` still
-  check it.
+- Loggers of different `FrontendOptions` can now be used in one application, e.g. `LoggerImpl<CustomFrontendOptions>`
+  on latency-critical threads and `quill::Logger` on the others, as long as each thread uses one of them. A call that
+  uses a thread's queue with other `FrontendOptions` values, such as logging, throws `QuillError`, and with RTTI
+  `FrontendImpl<T>::get_all_loggers()` and `get_valid_logger()` return only the loggers of `T`.
+  ([#1067](https://github.com/odygrd/quill/issues/1067))
+- Set `FrontendOptions::check_runtime_log_level` to `false` to remove the logger's log level check from `LOG_INFO`
+  and the other named macros, and from binary writes, when `QUILL_COMPILE_ACTIVE_LOG_LEVEL` alone decides which
+  statements run. `LOG_DYNAMIC`, `LOG_BACKTRACE` and the macro-free functions still check it.
 - Define `QUILL_DISABLE_LOG_BINARY` to compile out `LOG_BINARY` calls, including their arguments.
-- Added `disable()` to `BinaryWriter`, `PcapWriter` and `CsvWriter` to stop a writer at runtime, also while other
-  threads write to it. It requires `FrontendOptions::check_runtime_log_level` enabled, the default.
-- clang-tidy's `misc-include-cleaner` and include-what-you-use no longer ask code that uses e.g.
-  `quill::BackendOptions` through `quill/Backend.h` to include Quill's internal headers, ask code that
-  includes `quill/bundled/fmt/format.h` to include `base.h` for `fmtquill::format_to`, or report
-  `quill/std/*.h` and `quill/bundled/fmt/ranges.h` includes as unused.
+- Added `disable()` to `CsvWriter`, `BinaryWriter` and `PcapWriter` to stop a writer at runtime, also while other
+  threads write to it. It needs `FrontendOptions::check_runtime_log_level`, enabled by default.
+- Added `Backend::flush_from_signal_handler()` for an application's own signal handler, and on Windows
+  `flush_from_exception_filter()` and `flush_from_console_handler()` for its own exception filter and console handler.
+  They wait until the backend has written and flushed the records logged before the call.
+- clang-tidy's `misc-include-cleaner` and include-what-you-use accept code that includes only Quill's public headers,
+  e.g. `quill/Backend.h` for `quill::BackendOptions`, and no longer report `quill/std/*.h` and
+  `quill/bundled/fmt/ranges.h` includes as unused.
   ([#1063](https://github.com/odygrd/quill/issues/1063))
 
 ### Bug Fixes
 
-- On NetBSD, creating a `RotatingFileSink` could throw "Cannot list the directory of the rotating sink" with
-  "Invalid argument" when another process created or removed a file in the log directory at the same time.
+- Fixed the backend occasionally writing records of different threads out of order: after a large
+  `Logger::set_mdc()` grew a queue, after some `Frontend::shrink_thread_local_queue()` calls, or with
+  `BackendOptions::log_timestamp_ordering_grace_period` when the newer record reached its deadline first.
+- Continuous MDC updates on other threads could keep a log record, `Logger::flush_log()` or
+  `Frontend::remove_logger_blocking()` waiting indefinitely with a low `BackendOptions::transit_events_soft_limit` or
+  a backlog of records.
+- `Frontend::shrink_thread_local_queue(0)` between jobs that logged nothing allocated an empty queue for each job and
+  delayed the records of other threads.
+- In programs that import the C++20 module, `Logger::flush_log()` could return before the records were written and
+  the signal handler did not wait for the backend, with Clang 17 and optimisations or when an executable and a shared
+  library both link the module. With MSVC, calling `quill::init_signal_handler()` after importing the Release build of
+  the module failed with error C1605.
+- On Windows, `quill::init_signal_handler()` now flushes the logs after a `Backend::start()` without
+  `SignalHandlerOptions`, Ctrl+C or Ctrl+Break during the removal of the last logger flushes its records first, and a
+  backend thread that aborts while writing the last records no longer hangs the exit.
+- A `StreamSink` with a line-buffered stream, such as a `FileSink` with `set_write_buffer_size(0)` made line-buffered
+  in `FileEventNotifier::after_open`, now reports a write that fails at the end of a line, e.g. at a disk quota,
+  through `BackendOptions::error_notifier` instead of losing the record silently.
+- `PrometheusSink::register_gauge_family()` and the other `register_*_family()` functions now apply their settings to
+  a family's new runtime labels also when a metric of that name was registered by pointer first.
+- On NetBSD, creating a `RotatingFileSink` could throw "Cannot list the directory of the rotating sink" when another
+  process changed the log directory at the same time.
+- Logging a `std::map` or `std::multimap` with a const key type, such as `std::map<std::string const, int>`, failed
+  to compile with "Missing Codec".
+- Logging a `std::unordered_map` or `std::unordered_multimap` with a const key type, such as
+  `std::unordered_map<std::string const, int, std::hash<std::string>>`, failed to compile with "Missing Codec".
+- A `LogRecord` built outside the backend, e.g. in a sink test, can leave `log_metadata` unset when the pattern uses
+  no log statement attribute such as `%(file_name)`.
+- On Windows, a `RotatingFileSink` whose file another process holds open without delete sharing, e.g. a log viewer,
+  no longer stops the backend for 250 ms at each rotation attempt. As on the other platforms, a failed size or time
+  rotation is retried by a write at least a second later.
+- `ManualBackendWorker::init()` with invalid `BackendOptions` no longer keeps the callables of the rejected options,
+  such as an `error_notifier` and the objects it owns, and rejects a too large `rdtsc_resync_interval` before
+  converting it.
+- In programs that import the C++20 module, `QUILL_LOGGABLE_DEFERRED_FORMAT` and `QUILL_LOGGABLE_DIRECT_FORMAT` from
+  `quill/HelperMacros.h` failed to compile, as the module did not export `fmtquill::ostream_formatter`.
+- On Windows, the `quill_module` target of the C++20 module is now a static library, so a parent project that sets
+  `BUILD_SHARED_LIBS=ON` no longer fails to link it with LNK1181.
+- With MSVC `/W4 /WX`, a program with a global variable named `logger` or `logger_ptr` no longer fails to compile
+  with C4459 in Quill's headers, e.g. when it calls the macro-free functions or `Frontend::remove_logger()`.
+- With MinGW, `%(thread_name)` printed `ThreadNameDisabled` and `BackendOptions::thread_name` did not name the
+  backend thread. Thread names now work as with MSVC.
+- On Windows, a project that takes Quill's compiler flags from pkg-config could not find the headers when Quill was
+  installed under a path with spaces, such as `C:/Program Files/quill`: the include flag of `quill.pc` kept the
+  escapes that pkgconf adds to the spaces.
 
 ## v14.1.0
 

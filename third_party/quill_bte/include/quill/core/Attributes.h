@@ -10,8 +10,8 @@
  * Library version, e.g. `#if QUILL_VERSION >= 140000`. The inline namespace follows the major
  * version so that different major versions linked into one program do not clash.
  */
-#define QUILL_VERSION_MAJOR 14
-#define QUILL_VERSION_MINOR 1
+#define QUILL_VERSION_MAJOR 15
+#define QUILL_VERSION_MINOR 0
 #define QUILL_VERSION_PATCH 0
 #define QUILL_VERSION                                                                              \
   (QUILL_VERSION_MAJOR * 10000 + QUILL_VERSION_MINOR * 100 + QUILL_VERSION_PATCH)
@@ -190,7 +190,7 @@
 #endif
 
 /**
- * Module export helpers
+ * Module helpers
  */
 #ifndef QUILL_BEGIN_EXPORT
   #if defined(QUILL_MODULE)
@@ -202,6 +202,15 @@
     #define QUILL_BEGIN_EXPORT
     #define QUILL_END_EXPORT
   #endif
+#endif
+
+// - Header builds     -> inline
+// - GCC/Clang modules -> inline
+// - MSVC modules      -> empty (one definition in the module object)
+#if defined(QUILL_MODULE) && defined(_MSC_VER) && !defined(__clang__)
+  #define QUILL_MODULE_INLINE
+#else
+  #define QUILL_MODULE_INLINE inline
 #endif
 
 /**

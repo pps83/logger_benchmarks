@@ -14,8 +14,7 @@ ConsoleSink
 ``ConsoleSink`` writes to ``stdout`` or ``stderr``. ``ConsoleSinkConfig::ColourMode::Automatic`` enables colour
 on supported terminals, including Windows consoles, unless ``NO_COLOR`` has a value.
 
-For UTF-8 on a Windows console, call ``SetConsoleOutputCP(CP_UTF8)`` and disable or customize
-:cpp:member:`BackendOptions::check_printable_char` to preserve the bytes. Redirection to a pipe or file
+For UTF-8 on a Windows console, call ``SetConsoleOutputCP(CP_UTF8)``. Redirection to a pipe or file
 writes the bytes without console code-page conversion.
 
 FileSink
@@ -56,6 +55,9 @@ record remainder. A buffered stream can discard bytes.
     auto file_sink = quill::Frontend::create_or_get_sink<quill::FileSink>(
       std::filesystem::path{L"C:\\logs\\\u65e5\u8a8c.log"}, quill::FileSinkConfig{});
 
+A path longer than 260 characters needs the ``\\?\`` prefix, e.g. ``\\?\C:\logs\...\app.log``, unless the
+process has long paths enabled (the ``LongPathsEnabled`` policy and a ``longPathAware`` manifest).
+
 File Callbacks
 ^^^^^^^^^^^^^^
 
@@ -83,6 +85,10 @@ RotatingFileSink
 - If cleanup or recovery requires a scan and the directory cannot be listed (even if writable), the sink
   throws ``QuillError`` and leaves the files intact to avoid overwriting an undiscovered backup. Open mode
   ``w`` with ``set_remove_old_files(false)`` skips the scan.
+- With rotation configured, creating the sink with a path whose file name is a symbolic link throws
+  ``QuillError``: a rotation would rename the link and not its file. Use the path of the file. A symbolic link to
+  a directory of the path is fine. This applies to every rotating sink, e.g. ``RotatingJsonFileSink`` and
+  ``RotatingSink<LogfmtFileSink>``.
 
 .. literalinclude:: ../examples/rotating_file_logging.cpp
    :language: cpp
@@ -153,8 +159,11 @@ StreamSink
 
 :cpp:class:`StreamSink` writes to C ``FILE*`` streams, including ``stdout``, ``stderr`` and application files.
 It also underlies :cpp:class:`ConsoleSink`. Open your stream with ``fopen()`` or POSIX ``fdopen()`` and pass
-the handle to the constructor. The filename is an identifier. The application owns the stream and must
-keep it open until the backend finishes.
+the handle to the constructor. The first argument is then a label, which ``get_filename()`` returns as it is: it
+selects no stream and no directory is created for it. The application owns the stream and must keep it open until
+the backend finishes. When flushing pending output, the sink checks and clears the stream's
+error indicator. A write error from another writer on that stream can therefore trigger a warning about incomplete
+output. On Windows, ``stdout`` and ``stderr`` are written with ``WriteFile`` and not checked.
 
 For an unbuffered stream, such as a pipe writer, enable retries on signal interruption in two steps.
 

@@ -171,10 +171,10 @@ TEST_CASE("invalid_thread_context_counter_handles_large_batches")
 }
 
 /***/
-void take_thread_context(ThreadContext** thread_context, std::string* thread_id)
+void take_thread_context(ThreadContext** thread_context, bool* has_own_thread_id)
 {
   *thread_context = get_local_thread_context<FrontendOptions>();
-  *thread_id = std::string{(*thread_context)->thread_id()};
+  *has_own_thread_id = (*thread_context)->thread_id() == std::to_string(get_thread_id());
 }
 
 /***/
@@ -183,16 +183,17 @@ TEST_CASE("pooled_thread_context_is_reused_by_the_next_thread")
   auto& manager = ThreadContextManager::instance();
 
   ThreadContext* first{nullptr};
-  std::string first_thread_id;
-  std::thread{take_thread_context, &first, &first_thread_id}.join();
+  bool first_has_own_thread_id{false};
+  std::thread{take_thread_context, &first, &first_has_own_thread_id}.join();
+  REQUIRE(first_has_own_thread_id);
   REQUIRE_FALSE(first->is_valid());
   manager.remove_shared_invalidated_thread_context(first, 1);
 
   ThreadContext* second{nullptr};
-  std::string second_thread_id;
-  std::thread{take_thread_context, &second, &second_thread_id}.join();
+  bool second_has_own_thread_id{false};
+  std::thread{take_thread_context, &second, &second_has_own_thread_id}.join();
   REQUIRE_EQ(second, first);
-  REQUIRE_NE(second_thread_id, first_thread_id);
+  REQUIRE(second_has_own_thread_id);
   REQUIRE(manager.has_invalid_thread_context());
   manager.remove_shared_invalidated_thread_context(second);
   REQUIRE_FALSE(manager.has_invalid_thread_context());

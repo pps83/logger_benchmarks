@@ -22,6 +22,10 @@
   #include <unistd.h>
 #endif
 
+#if defined(_WIN32) && defined(_MSC_VER) && !defined(__GNUC__)
+  #pragma warning(disable : 4996)
+#endif
+
 TEST_SUITE_BEGIN("FileSink");
 
 using namespace quill;
@@ -86,7 +90,7 @@ std::string read_file_bytes(fs::path const& filename)
   return std::string{std::istreambuf_iterator<char>{file}, std::istreambuf_iterator<char>{}};
 }
 
-void write_log_statement(FileSink& file_sink, std::string_view log_statement)
+void write_log_statement(StreamSink& file_sink, std::string_view log_statement)
 {
   file_sink.write_log(LogRecord{nullptr,
                                 0,
@@ -1617,6 +1621,77 @@ TEST_CASE("stream_sink_reports_persistent_write_errors")
   std::fclose(stream);
   REQUIRE(error_reported);
 #endif
+}
+
+/***/
+TEST_CASE("stream_sink_reports_a_failed_line_buffered_write")
+{
+#if !defined(__linux__) || defined(QUILL_NO_EXCEPTIONS)
+  return;
+#else
+  // Every write to this device fails. A line-buffered stream writes at the end of each line, and
+  // after a failure glibc's fwrite returns the full count of the next record, so only the flush can
+  // report that one
+  FILE* stream = std::fopen("/dev/full", "w");
+  REQUIRE_NE(stream, nullptr);
+  REQUIRE_EQ(std::setvbuf(stream, nullptr, _IOLBF, BUFSIZ), 0);
+
+  size_t errors_reported{0};
+
+  {
+    StreamSink sink{"stream_sink_reports_a_failed_line_buffered_write", stream};
+
+    for (std::string_view const record : {"first\n", "second\n"})
+    {
+      try
+      {
+        write_log_statement(sink, record);
+        sink.flush_sink(SinkFlushReason::Explicit);
+      }
+      catch (QuillError const&)
+      {
+        ++errors_reported;
+      }
+    }
+  }
+
+  bool const error_cleared = std::ferror(stream) == 0;
+  std::fclose(stream);
+
+  REQUIRE_EQ(errors_reported, 2u);
+  REQUIRE(error_cleared);
+#endif
+}
+
+/***/
+TEST_CASE("stream_sink_keeps_the_label_of_a_caller_owned_stream")
+{
+  fs::path const filename = "stream_sink_keeps_the_label_of_a_caller_owned_stream.log";
+  fs::path const label_directory = "stream_sink_keeps_the_label_of_a_caller_owned_stream_dir";
+  testing::remove_file(filename);
+
+  FILE* stream = std::fopen(filename.string().data(), "wb");
+  REQUIRE_NE(stream, nullptr);
+
+  {
+    // "stdout" names the caller's stream instead of selecting the process stdout
+    StreamSink stdout_label_sink{"stdout", stream};
+    REQUIRE_EQ(stdout_label_sink.get_filename().string(), std::string{"stdout"});
+    write_log_statement(stdout_label_sink, "first\n");
+    stdout_label_sink.flush_sink(SinkFlushReason::Explicit);
+
+    // A label with a directory is neither made absolute nor created
+    StreamSink path_label_sink{label_directory / "child", stream};
+    REQUIRE_EQ(path_label_sink.get_filename().string(), (label_directory / "child").string());
+    REQUIRE_FALSE(fs::exists(label_directory));
+    write_log_statement(path_label_sink, "second\n");
+    path_label_sink.flush_sink(SinkFlushReason::Explicit);
+  }
+
+  std::fclose(stream);
+  REQUIRE_EQ(read_file_bytes(filename), std::string{"first\nsecond\n"});
+
+  testing::remove_file(filename);
 }
 
 /***/

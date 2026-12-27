@@ -126,6 +126,10 @@ Customizing Log Message Formats
 Advanced Pattern Formatter Configuration
 -----------------------------------------
 
+``PatternFormatterOptions`` is an aggregate: give its first members in order, as above, set any member after
+construction, as below, or in C++20 name them, e.g.
+``quill::PatternFormatterOptions{.format_pattern = "%(message)", .source_location_path_strip_prefix = "/src/"}``.
+
 **Source paths.** Strip prefixes or normalize relative components in ``%(source_location)`` (path and line).
 
 .. code-block:: cpp
@@ -199,7 +203,8 @@ See :doc:`log_tagging` for the tag APIs.
    // Customize timestamp format (same as strftime + fractional specifiers)
    options.timestamp_pattern = "%Y-%m-%d %H:%M:%S.%Qms";  // Include date and milliseconds
 
-**Multi-line messages.** Choose whether continuation lines repeat the metadata.
+**Multi-line messages.** Choose whether continuation lines repeat the metadata. A record with named arguments
+whose pattern has ``%(named_args)`` gets it on the first line only, so that the named arguments are printed once.
 
 .. code-block:: cpp
 

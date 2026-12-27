@@ -32,7 +32,8 @@ void log_messages(Logger* logger, std::string const& thread_name)
 void flush_without_logging(bool* flushed, bool* used_a_queue)
 {
   *flushed = Backend::flush_all(std::chrono::seconds{5});
-  *used_a_queue = detail::FrontendThreadState::thread_context != nullptr;
+  *used_a_queue =
+    detail::FrontendThreadState::thread_context[static_cast<size_t>(FrontendOptions::queue_type)] != nullptr;
 }
 
 /***/

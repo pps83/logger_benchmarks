@@ -41,8 +41,9 @@ int main()
   constexpr bool stream_is_unbuffered{true};
   auto sink = quill::Frontend::create_or_get_sink<quill::StreamSink>(
     "unbuffered_stream_sink", // Sink registry name
-    "unbuffered_stream.log",  // Filename/label; StreamSink does not open it
-    stream.get(), std::nullopt, quill::FileEventNotifier{}, stream_is_unbuffered);
+    "unbuffered_stream.log",  // Label returned by get_filename(); StreamSink does not open it
+    stream.get(), std::optional<quill::PatternFormatterOptions>{}, quill::FileEventNotifier{},
+    stream_is_unbuffered);
 
   quill::Logger* logger = quill::Frontend::create_or_get_logger(
     "unbuffered_stream_logger", sink, quill::PatternFormatterOptions{"%(message)"});

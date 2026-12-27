@@ -73,6 +73,15 @@ TEST_CASE("unbounded_queue_shrink")
 
   REQUIRE_EQ(buffer.bytes_written(), 5 * CHUNK);
   REQUIRE_EQ(buffer.bytes_read(), 5 * CHUNK);
+
+  // Both requests round to one byte, so the reader should switch nodes only once.
+  buffer.shrink(0);
+  buffer.shrink(0);
+
+  auto const result = buffer.prepare_read();
+  REQUIRE(result.allocation);
+  REQUIRE_EQ(result.new_capacity, 1u);
+  REQUIRE(buffer.empty());
 }
 
 TEST_CASE("unbounded_queue_keeps_the_last_record_read_in_its_node")
@@ -242,10 +251,11 @@ TEST_CASE("unbounded_queue_cached_reservation_across_nodes")
   for (uint32_t i = 0; i < record_count; ++i)
   {
     write_record(i);
+    // Repeated counts include new writes to the last node and any nodes added after it.
+    REQUIRE_EQ(buffer.bytes_written(), (i + 1u) * record_size);
   }
 
   REQUIRE_EQ(buffer.producer_capacity(), 8 * initial_capacity);
-  REQUIRE_EQ(buffer.bytes_written(), record_count * record_size);
 
   for (uint32_t i = 0; i < record_count; ++i)
   {
@@ -324,6 +334,8 @@ TEST_CASE("unbounded_queue_read_write_multithreaded_plain_ints")
   producer_thread.join();
   consumer_thread.join();
   REQUIRE(buffer.empty());
+  // The consumer has already deleted earlier nodes before the first count.
+  REQUIRE_EQ(buffer.bytes_written(), buffer.bytes_read());
 }
 
 TEST_SUITE_END();

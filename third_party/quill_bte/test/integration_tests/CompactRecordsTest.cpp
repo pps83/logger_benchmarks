@@ -91,7 +91,9 @@ TEST_CASE("compact_records")
   // The thread's first log sets up its queue
   LOG_INFO(logger, "regular {}", 1);
 
-  auto& queue = detail::FrontendThreadState::thread_context->get_spsc_queue<FrontendOptions::queue_type>();
+  detail::ThreadContext* const thread_context =
+    detail::FrontendThreadState::thread_context[static_cast<size_t>(FrontendOptions::queue_type)];
+  auto& queue = thread_context->get_spsc_queue<FrontendOptions::queue_type>();
   detail::BoundedSPSCQueue::Writer& writer = queue.producer_writer();
 
   for (uint32_t i = 0; i < 3; ++i)
@@ -117,7 +119,7 @@ TEST_CASE("compact_records")
   REQUIRE_EQ(message_sink->messages, expected);
 
   // Each compact record is decoded with its thread's context, and the decoder's metadata reaches the sink
-  std::string const thread_id{detail::FrontendThreadState::thread_context->thread_id()};
+  std::string const thread_id{thread_context->thread_id()};
   REQUIRE_EQ(decoded_thread_ids, std::vector<std::string>(3, thread_id));
   REQUIRE_EQ(message_sink->metadata[1], &compact_metadata);
   REQUIRE_EQ(message_sink->metadata[2], &odd_metadata);

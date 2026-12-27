@@ -61,9 +61,6 @@ static bool page_is_resident(std::byte* page)
 /***/
 TEST_CASE("backend_faults_in_the_pages_of_a_queue_made_without_prefault")
 {
-  // The logger's options are claimed first: the queue's own capacity would otherwise be the application's
-  detail::check_frontend_options(detail::FrontendOptionsValues::of<FrontendOptions>());
-
   constexpr size_t capacity{1024u * 1024u};
   detail::FrontendOptionsValues options = detail::FrontendOptionsValues::of<FrontendOptions>();
   options.initial_queue_capacity = capacity;

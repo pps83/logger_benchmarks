@@ -133,6 +133,7 @@ module;
   #include <sched.h>
   #include <sys/file.h>
   #include <sys/mman.h>
+  #include <sys/select.h>
   #include <sys/stat.h>
   #include <unistd.h>
   #if QUILL_HAS_INCLUDE(<sys/syscall.h>)
@@ -189,6 +190,12 @@ import std;
 
 #include "quill/bundled/fmt/ostream.h"
 #include "quill/bundled/fmt/ranges.h"
+
+// Bundled {fmt} does not export it, and the macros of quill/HelperMacros.h derive from it
+export namespace fmtquill
+{
+using ostream_formatter = basic_ostream_formatter<char>;
+}
 
 #include "quill/Backend.h"
 #include "quill/BackendTscClock.h"

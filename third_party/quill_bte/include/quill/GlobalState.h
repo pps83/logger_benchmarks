@@ -9,6 +9,7 @@
 #include "quill/Backend.h"
 #include "quill/backend/BackendManager.h"
 #include "quill/backend/SignalHandler.h"
+#include "quill/backend/ThreadUtilities.h"
 #include "quill/core/Attributes.h"
 #include "quill/core/LoggerManager.h"
 #include "quill/core/MetricManager.h"
@@ -47,6 +48,12 @@ public:
   ~GlobalState()
   {
     Backend::stop();
+    // At process exit the thread-local destructor may already have run.
+    if (!detail::FrontendThreadState::released)
+    {
+      detail::scoped_thread_context().reset();
+    }
+
     detail::BackendManager::destroy_instance();
     detail::LoggerManager::destroy_instance();
     detail::SinkManager::destroy_instance();

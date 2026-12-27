@@ -13,7 +13,6 @@
 #include "quill/core/PatternFormatterOptions.h"
 #include "quill/core/QuillError.h"
 #include "quill/core/Spinlock.h"
-#include "quill/core/ThreadContextManager.h"
 
 #ifndef QUILL_MODULE
   #include <algorithm>
@@ -69,12 +68,16 @@ public:
   QUILL_NODISCARD LoggerBase* get_logger(std::string const& logger_name) const
   {
     LockGuard const lock{_spinlock};
-    LoggerBase* logger = _find_logger(logger_name);
-    return logger && logger->is_valid_logger() ? logger : nullptr;
+    LoggerBase* logger_base = _find_logger(logger_name);
+    return logger_base && logger_base->is_valid_logger() ? logger_base : nullptr;
   }
 
-  /***/
-  QUILL_NODISCARD std::vector<LoggerBase*> get_all_loggers() const
+  /**
+   * @return the valid loggers that `accept` returns true for. `accept` runs under the lock, while
+   * the backend cannot destroy the logger
+   */
+  template <typename TAccept>
+  QUILL_NODISCARD std::vector<LoggerBase*> get_all_loggers_if(TAccept accept) const
   {
     QUILL_TRY
     {
@@ -85,7 +88,7 @@ public:
       for (auto const& elem : _loggers)
       {
         // we can not add invalidated loggers as they can be removed at any time
-        if (elem->is_valid_logger())
+        if (elem->is_valid_logger() && accept(elem.get()))
         {
           loggers.push_back(elem.get());
         }
@@ -102,58 +105,60 @@ public:
 #endif
   }
 
-  /**
-   * @return the first valid logger that takes log statements, never the logger of a writer, see
-   * _is_writer_logger(). nullptr if there is none
-   */
-  QUILL_NODISCARD LoggerBase* get_valid_logger(std::string_view exclude_logger_substr = {}) const
+  /***/
+  QUILL_NODISCARD std::vector<LoggerBase*> get_all_loggers() const
   {
-    // Retrieves any valid logger without the need for constructing a vector
+    return get_all_loggers_if([](LoggerBase const*) { return true; });
+  }
+
+  /**
+   * @return the first valid logger that takes log statements and that `accept` returns true for,
+   * never the logger of a writer, see _is_writer_logger(). nullptr if there is none
+   */
+  template <typename TAccept>
+  QUILL_NODISCARD LoggerBase* get_valid_logger_if(TAccept accept) const
+  {
     LockGuard const lock{_spinlock};
 
     for (auto const& elem : _loggers)
     {
-      // we can not add invalidated loggers as they can be removed at any time
-      if (elem->is_valid_logger() && !_is_writer_logger(*elem))
+      if (elem->is_valid_logger() && !_is_writer_logger(*elem) && accept(elem.get()))
       {
-        // Return the logger only if it does not match the exclude_logger_substr
-        if (exclude_logger_substr.empty() ||
-            elem->get_logger_name().find(exclude_logger_substr) == std::string::npos)
-        {
-          // Return this logger if it's valid and not excluded
-          return elem.get();
-        }
+        return elem.get();
       }
     }
 
     return nullptr;
   }
 
-  /***/
+  /** @return get_valid_logger_if() for a logger whose name does not contain `exclude_logger_substr` */
+  QUILL_NODISCARD LoggerBase* get_valid_logger(std::string_view exclude_logger_substr = {}) const
+  {
+    return get_valid_logger_if(
+      [exclude_logger_substr](LoggerBase const* logger_base)
+      {
+        return exclude_logger_substr.empty() ||
+          (logger_base->get_logger_name().find(exclude_logger_substr) == std::string::npos);
+      });
+  }
+
+  /** @return get_valid_logger_if() for a logger whose name contains none of `exclude_logger_substrs` */
   QUILL_NODISCARD LoggerBase* get_valid_logger(std::vector<std::string> const& exclude_logger_substrs) const
   {
-    LockGuard const lock{_spinlock};
-    for (auto const& elem : _loggers)
-    {
-      if (elem->is_valid_logger() && !_is_writer_logger(*elem))
+    return get_valid_logger_if(
+      [&exclude_logger_substrs](LoggerBase const* logger_base)
       {
-        bool excluded = false;
         for (auto const& exclude_substr : exclude_logger_substrs)
         {
-          if (!exclude_substr.empty() && elem->get_logger_name().find(exclude_substr) != std::string::npos)
+          if (!exclude_substr.empty() &&
+              (logger_base->get_logger_name().find(exclude_substr) != std::string::npos))
           {
-            excluded = true;
-            break;
+            return false;
           }
         }
 
-        if (!excluded)
-        {
-          return elem.get();
-        }
-      }
-    }
-    return nullptr;
+        return true;
+      });
   }
 
   /***/
@@ -163,10 +168,7 @@ public:
     return _loggers.size();
   }
 
-  /**
-   * For the backend and the signal handler only. Calls cb for every logger, invalidated ones
-   * included
-   */
+  /** For the backend only. Calls cb for every logger, invalidated ones included */
   template <typename TCallback>
   void for_each_logger(TCallback cb) const
   {
@@ -199,9 +201,9 @@ public:
       LockGuard const lock{_spinlock};
       _ensure_env_log_level_parsed();
 
-      LoggerBase* logger_ptr = _find_logger(logger_name);
+      LoggerBase* existing_logger = _find_logger(logger_name);
 
-      if (logger_ptr && !logger_ptr->is_valid_logger())
+      if (existing_logger && !existing_logger->is_valid_logger())
       {
         QUILL_THROW(QuillError{"Logger with name \"" + logger_name +
                                "\" is pending removal and cannot be recreated until the backend "
@@ -210,7 +212,7 @@ public:
                                "synchronously."});
       }
 
-      if (logger_ptr)
+      if (existing_logger)
       {
         QUILL_THROW(
           QuillError{"Logger with name \"" + logger_name +
@@ -249,9 +251,9 @@ public:
       LockGuard const lock{_spinlock};
       _ensure_env_log_level_parsed();
 
-      LoggerBase* logger_ptr = _find_logger(logger_name);
+      LoggerBase* existing_logger = _find_logger(logger_name);
 
-      if (logger_ptr && !logger_ptr->is_valid_logger())
+      if (existing_logger && !existing_logger->is_valid_logger())
       {
         QUILL_THROW(QuillError{"Logger with name \"" + logger_name +
                                "\" is pending removal and cannot be recreated until the backend "
@@ -260,11 +262,9 @@ public:
                                "synchronously."});
       }
 
-      if (logger_ptr)
+      if (existing_logger)
       {
-        // The existing logger is returned as TLogger, so it must use the same FrontendOptions
-        _check_frontend_options(FrontendOptionsValues::of<typename TLogger::frontend_options_t>(), logger_name);
-        return logger_ptr;
+        return existing_logger;
       }
 
       return _insert_new_logger<TLogger>(logger_name, static_cast<std::vector<std::shared_ptr<Sink>>&&>(sinks),
@@ -285,15 +285,7 @@ public:
   {
     if (!source_logger)
     {
-      LoggerBase* logger_ptr = get_logger(logger_name);
-
-      if (logger_ptr)
-      {
-        // The existing logger is returned as TLogger, so it must use the same FrontendOptions
-        _check_frontend_options(FrontendOptionsValues::of<typename TLogger::frontend_options_t>(), logger_name);
-      }
-
-      return logger_ptr;
+      return get_logger(logger_name);
     }
 
     // Frontend validates that the source logger uses the same frontend specialization.
@@ -303,9 +295,9 @@ public:
   }
 
   /***/
-  void remove_logger(LoggerBase* logger)
+  void remove_logger(LoggerBase* logger_base)
   {
-    logger->mark_invalid();
+    logger_base->mark_invalid();
     _has_invalidated_loggers.store(true, std::memory_order_release);
     _loggers_generation.fetch_add(1, std::memory_order_release);
   }
@@ -327,13 +319,13 @@ public:
 
         // In two stages. The names of the loggers that can be removed are copied first, which
         // can fail to allocate: no logger has left the manager by then
-        for (auto const& logger : _loggers)
+        for (auto const& candidate_logger : _loggers)
         {
-          if (!logger->is_valid_logger())
+          if (!candidate_logger->is_valid_logger())
           {
-            if (can_remove_logger(logger.get()))
+            if (can_remove_logger(candidate_logger.get()))
             {
-              removed_loggers.push_back(logger->get_logger_name());
+              removed_loggers.push_back(candidate_logger->get_logger_name());
             }
             else
             {
@@ -486,10 +478,7 @@ private:
     }
   }
 
-  /**
-   * Constructs and registers a logger. Called with _spinlock held.
-   * @throws QuillError if TLogger uses different FrontendOptions values than earlier loggers.
-   */
+  /** Constructs and registers a logger. Called with _spinlock held */
   template <typename TLogger>
   QUILL_NODISCARD LoggerBase* _insert_new_logger(std::string const& logger_name,
                                                  std::vector<std::shared_ptr<Sink>> sinks,
@@ -498,10 +487,6 @@ private:
                                                  typename TLogger::clock_object_t* clock,
                                                  std::optional<LogLevel> initial_log_level = std::nullopt)
   {
-    constexpr FrontendOptionsValues frontend_options =
-      FrontendOptionsValues::of<typename TLogger::frontend_options_t>();
-    _check_frontend_options(frontend_options, logger_name);
-
     std::unique_ptr<LoggerBase> new_logger{
       new TLogger{logger_name, static_cast<std::vector<std::shared_ptr<Sink>>&&>(sinks),
                   pattern_formatter_options, clock_source, clock}};
@@ -515,46 +500,30 @@ private:
       new_logger->set_log_level(_env_log_level);
     }
 
-    LoggerBase* const logger_ptr = new_logger.get();
+    LoggerBase* const inserted_logger = new_logger.get();
     _insert_logger(static_cast<std::unique_ptr<LoggerBase>&&>(new_logger));
 
-    return logger_ptr;
-  }
-
-  /**
-   * FrontendOptions are application-wide. A logger with a different queue_type would reinterpret
-   * a thread's queue as another type, and other differences would be ignored by threads whose
-   * queue was already created.
-   * @throws QuillError if `frontend_options` differ from the ones already in use
-   */
-  static void _check_frontend_options(FrontendOptionsValues const& frontend_options, std::string const& user)
-  {
-    if (QUILL_UNLIKELY(!ThreadContextManager::instance().claim_frontend_options(frontend_options)))
-    {
-      QUILL_THROW(QuillError{"\"" + user +
-                             "\" uses different FrontendOptions than the rest of the application. "
-                             "Use one FrontendOptions specialization throughout the application."});
-    }
+    return inserted_logger;
   }
 
   /**
    * @return true for the logger that a CsvWriter or a BinaryWriter created for its records. The
    * writers start the names of their loggers with these prefixes
    */
-  QUILL_NODISCARD static bool _is_writer_logger(LoggerBase const& logger) noexcept
+  QUILL_NODISCARD static bool _is_writer_logger(LoggerBase const& logger_base) noexcept
   {
-    std::string const& logger_name = logger.get_logger_name();
+    std::string const& logger_name = logger_base.get_logger_name();
     return (logger_name.rfind("__csv__", 0) == 0) || (logger_name.rfind("__binary__", 0) == 0);
   }
 
   /***/
-  void _insert_logger(std::unique_ptr<LoggerBase> logger)
+  void _insert_logger(std::unique_ptr<LoggerBase> new_logger)
   {
-    auto search_it = std::lower_bound(_loggers.begin(), _loggers.end(), logger->get_logger_name(),
+    auto search_it = std::lower_bound(_loggers.begin(), _loggers.end(), new_logger->get_logger_name(),
                                       [](std::unique_ptr<LoggerBase> const& a, std::string const& b)
                                       { return a->get_logger_name() < b; });
 
-    _loggers.insert(search_it, static_cast<std::unique_ptr<LoggerBase>&&>(logger));
+    _loggers.insert(search_it, static_cast<std::unique_ptr<LoggerBase>&&>(new_logger));
     _loggers_generation.fetch_add(1, std::memory_order_release);
   }
 
@@ -565,7 +534,7 @@ private:
                                       [](std::unique_ptr<LoggerBase> const& a, std::string const& b)
                                       { return a->get_logger_name() < b; });
 
-    return (search_it != std::end(_loggers) && search_it->get()->get_logger_name() == target)
+    return (search_it != _loggers.end() && search_it->get()->get_logger_name() == target)
       ? search_it->get()
       : nullptr;
   }

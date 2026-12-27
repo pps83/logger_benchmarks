@@ -25,7 +25,7 @@ creates it.
 | `LogfmtConsoleSink`, `LogfmtFileSink` | `LogfmtSink.h` | none, `FileSinkConfig` (optional) |
 | `SyslogSink`, `SystemdSink` | `SyslogSink.h`, `SystemdSink.h` | their config (optional); not on Windows, and `SystemdSink` on Linux only, without libsystemd. `<syslog.h>`, which both include, defines `LOG_INFO` and others as numbers: include these headers only in a setup `.cpp` that defines `QUILL_DISABLE_NON_PREFIXED_MACROS` before any include and logs with `QUILL_LOG_*` |
 | `AndroidSink`, `NullSink` | `AndroidSink.h`, `NullSink.h` | config (optional; link the NDK `log` library), none |
-| `StreamSink` | `StreamSink.h` | `"stdout"`, `"stderr"`, or a label and a `FILE*` that you own |
+| `StreamSink` | `StreamSink.h` | `"stdout"`, `"stderr"`, or a label and a `FILE*` that you own; the label is only a name |
 
 ```cpp
 #include "quill/sinks/ConsoleSink.h"
@@ -63,6 +63,9 @@ quill::Logger* create_app_logger()
 - Windows: rotation renames the file, which fails while another program holds it open without
   `FILE_SHARE_DELETE`; the file then grows past its limit, without an error, until a rename succeeds.
   A console shows UTF-8 after `SetConsoleOutputCP(CP_UTF8)`; a GUI program or a service has none.
+- A rotating sink (`RotatingFileSink`, `RotatingJsonFileSink`, `RotatingSink<LogfmtFileSink>`) with
+  rotation configured throws `QuillError` when created for a path whose file name is a symbolic link;
+  pass the path of the file. A linked directory in the path is fine.
 - `FileSinkConfig` also has `set_filename_append_option(quill::FilenameAppendOption::StartDateTime)`
   for a new file per run, `set_fsync_enabled`, `set_write_buffer_size` and `set_file_header`.
   Every setter is documented in `quill/sinks/FileSink.h` and `RotatingSink.h`, and in
@@ -111,12 +114,15 @@ quill::Logger* create_memory_logger()
   `log_timestamp`, `named_args`, `mdc`, `log_metadata->tags()`, ...) are in `quill/sinks/LogRecord.h`.
 - Optional overrides: `write_metric(quill::MetricRecord const&)`,
   `write_binary(quill::BinaryRecord const&)`, `run_periodic_tasks()`.
-- Only the backend thread calls a sink or filter: no mutex is needed for these functions.
+- Only the backend thread calls a sink or filter: no mutex is needed for these functions. If a
+  filter throws, the backend reports it through `BackendOptions::error_notifier` and skips the
+  record for that sink.
 
 ## Patterns
 
 `quill::PatternFormatterOptions{format_pattern, timestamp_pattern, timezone}` is the third
-argument of `create_or_get_logger`. The defaults are
+argument of `create_or_get_logger`. It is an aggregate: C++20 code can name any member,
+`{.format_pattern = "%(message)", .source_location_path_strip_prefix = "src/"}`. The defaults are
 `"%(time) [%(thread_id)] %(short_source_location:<28) LOG_%(log_level:<9) %(logger:<12) %(message)%(mdc)"`,
 `"%H:%M:%S.%Qns"` (no date) and `quill::Timezone::LocalTime`.
 
@@ -130,8 +136,9 @@ argument of `create_or_get_logger`. The defaults are
 - `%(tags)` ends with a space and `%(mdc)` starts with one: write `%(tags)%(message)%(mdc)`.
 - The timestamp pattern is `strftime()` plus at most one of `%Qms`, `%Qus`, `%Qns`; two of them
   silence the logger like an invalid pattern.
-- A multi-line message without named arguments gets the prefix on every line unless
-  `options.add_metadata_to_multi_line_logs = false`.
+- A multi-line message gets the prefix on every line unless
+  `options.add_metadata_to_multi_line_logs = false`, or it has named arguments and the pattern
+  `%(named_args)`, which then print once.
 - Level names are set for the backend, so for every logger: `BackendOptions::log_level_descriptions`
   and `log_level_short_codes`, arrays indexed by `quill::LogLevel`. A `JsonSinkConfig` can rename
   them for one JSON sink.

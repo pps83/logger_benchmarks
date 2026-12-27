@@ -1,7 +1,7 @@
 ---
 name: quill
 description: >-
-  Quill v14 (odygrd/quill), the asynchronous C++ logging library: write, review and fix code that
+  Quill v15 (odygrd/quill), the asynchronous C++ logging library: write, review and fix code that
   uses it, and migrate, convert or port a codebase to Quill from spdlog, glog, fmtlog, Boost.Log,
   NanoLog, printf or iostream logging. Use for quill/ includes, quill::Backend, quill::Frontend,
   quill::Logger, the LOG_INFO / LOG_DEBUG / LOG_ERROR / LOGV_ / LOGJ_ / LOG_BINARY macros,
@@ -13,17 +13,17 @@ description: >-
 license: MIT
 ---
 
-# Quill v14
+# Quill v15
 
 Header-only asynchronous C++17 logging: a log call copies its arguments into the calling thread's
 lock-free queue, and one backend thread formats and writes them. Namespace `quill`; the bundled
 {fmt} is `fmtquill`.
 
-**Do not write Quill from memory.** The API changed in v4, v7, v10 and v14, and models recall the
-old forms (`quill::start()`, `quill::get_logger()`, handlers). Use the forms below. A project that
-pins an older release (`GIT_TAG`, `vcpkg.json`, Conan) or whose `QUILL_VERSION_MAJOR` is missing or
-below 14 uses an older Quill: read [references/stale-api.md](references/stale-api.md) and keep its
-version unless asked to upgrade.
+**Do not write Quill from memory.** The API changed in v4, v7, v10, v14 and v15, and models recall
+the old forms (`quill::start()`, `quill::get_logger()`, handlers). Use the forms below. A project
+that pins an older release (`GIT_TAG`, `vcpkg.json`, Conan) or whose `QUILL_VERSION_MAJOR` is
+missing or below 15 uses an older Quill: read [references/stale-api.md](references/stale-api.md)
+and keep its version unless asked to upgrade.
 
 ## Setup
 
@@ -164,7 +164,7 @@ Details: the first five in [references/runtime.md](references/runtime.md), the l
 
 1. Nothing is written until `quill::Backend::start()` runs. One call per process.
 2. Every binary, tests included, links the setup library, whose sources include `quill/Backend.h`:
-   otherwise `quill::v14::detail::get_scoped_thread_context_impl` is undefined (MSVC `LNK2019`).
+   otherwise `quill::v<N>::detail::get_scoped_thread_context_impl` is undefined (MSVC `LNK2019`).
 3. Create sinks and loggers once at startup and keep the `quill::Logger*`. `create_or_get_logger`
    and `create_or_get_sink` return an existing name unchanged, ignoring the new arguments (with
    RTTI, a sink type the existing sink does not derive from throws). A logger's sinks, pattern and
@@ -179,7 +179,11 @@ Details: the first five in [references/runtime.md](references/runtime.md), the l
    `static` with a destructor that a sink or formatter uses must exist before `Backend::start()`:
    the drain at exit runs after the destructors of statics constructed later, and on Windows one
    first initialised during that drain hangs the exit.
-8. One `FrontendOptions` type per program. Custom options derive from `quill::FrontendOptions`;
+8. One `FrontendOptions` type per thread: all loggers a thread uses share its queue. Other threads
+   can use other options; look up each logger through the `FrontendImpl` it was created with
+   (without RTTI another one returns it cast to the wrong type, and `get_all_loggers()` returns
+   the loggers of every options type).
+   Custom options derive from `quill::FrontendOptions`;
    files that log then use `quill::LoggerImpl<Options>`, and only the setup sources
    `quill::FrontendImpl<Options>`, which needs `quill/Frontend.h`.
 9. `flush_log()` and `remove_logger_blocking()` wait for the backend. Called with no backend running
@@ -189,15 +193,16 @@ Details: the first five in [references/runtime.md](references/runtime.md), the l
     after the fork, in each process.
 11. A pattern is checked on the backend. An unknown or repeated attribute only prints
     `Invalid format pattern` to stderr, and that logger then writes nothing.
-12. In a message with a string, `char` or user-type argument, bytes outside printable ASCII, tab, CR
-    and LF print as `\xNN` unless `backend_options.check_printable_char = {}`.
+12. In a message with a string, `char` or user-type argument, ASCII control characters other than
+    tab, CR and LF, and DEL, print as `\xNN` unless `backend_options.check_printable_char = {}`.
+    UTF-8 is written as it is.
 13. `<syslog.h>` and other libraries define `LOG_INFO`, `LOG_DEBUG`, `LOG_WARNING`. In such files
     define `QUILL_DISABLE_NON_PREFIXED_MACROS` and write `QUILL_LOG_INFO(...)`.
 14. On a hot path use the macros, pass values, not pre-formatted strings, and never call `flush_log()`.
 15. After a change, run once and read stderr: Quill reports invalid patterns, format errors,
     dropped records and queue growth there.
 
-## Old forms that do not compile in v14
+## Old forms that do not compile in v15
 
 | Do not write | Write |
 |---|---|
@@ -208,7 +213,7 @@ Details: the first five in [references/runtime.md](references/runtime.md), the l
 | `quill::stdout_handler()`, `quill::file_handler()`, `Handler` | `Frontend::create_or_get_sink<quill::ConsoleSink>("id")`, `<quill::FileSink>("path")` |
 | `handler->set_pattern(...)` | `quill::PatternFormatterOptions{...}` when creating the logger |
 | `quill::flush()` | `logger->flush_log()` |
-| `Backend::start_with_signal_handler<...>()` | `Backend::start<quill::FrontendOptions>(options, quill::SignalHandlerOptions{})` |
+| `Backend::start_with_signal_handler<...>()`, `Backend::start<quill::FrontendOptions>(options, signal_options)` | `Backend::start(options, quill::SignalHandlerOptions{})` |
 | a `quill::ClockSourceType` or `&clock` argument | `quill::ClockSource::system()`, `quill::ClockSource::custom(clock)` |
 | `write_log(MacroMetadata const*, uint64_t, ...)` in a sink | `write_log(quill::LogRecord const& record)` |
 | `LOG_WARN`, `LOG_TRACE`, `LOG_FATAL`, `LOG_INFO_WITH_TAGS`, `LOG_INFO_CFORMAT` | `LOG_WARNING`, `LOG_TRACE_L1`, `LOG_CRITICAL`, `LOG_INFO_TAGS`, `LOG_INFO` with `{}` |

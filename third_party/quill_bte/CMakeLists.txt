@@ -238,6 +238,7 @@ set(HEADER_FILES
         include/quill/backend/PatternFormatter.h
         include/quill/backend/RdtscClock.h
         include/quill/backend/SignalHandler.h
+        include/quill/backend/SignalHandlerFlush.h
         include/quill/backend/StringFromTime.h
         include/quill/backend/ThreadUtilities.h
         include/quill/backend/TimestampFormatter.h
@@ -462,7 +463,12 @@ if (QUILL_BUILD_MODULE)
         message(FATAL_ERROR "QUILL_BUILD_MODULE requires CMAKE_CXX_STANDARD to be 20 or higher.")
     endif ()
 
-    add_library(quill_module)
+    if (WIN32)
+        # A module exports no DLL symbols: with BUILD_SHARED_LIBS=ON, a DLL would have no import library
+        add_library(quill_module STATIC)
+    else ()
+        add_library(quill_module)
+    endif ()
     add_library(quill::quill_module ALIAS quill_module)
 
     target_sources(quill_module
@@ -492,6 +498,10 @@ if (QUILL_BUILD_MODULE)
         elseif (CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
             target_compile_options(quill_module PUBLIC -fno-exceptions -fno-rtti)
         endif ()
+    endif ()
+
+    if (QUILL_BUILD_TESTS AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/test/module)
+        add_subdirectory(test/module)
     endif ()
 endif ()
 
@@ -536,16 +546,24 @@ if (QUILL_MASTER_PROJECT OR QUILL_ENABLE_INSTALL)
     endif ()
 
     # The include directory of quill.pc. Under the prefix it is given relative to the .pc file, so
-    # that the package can be installed to another prefix with cmake --install --prefix
-    if (IS_ABSOLUTE "${QUILL_INC_DIR}")
-        set(QUILL_PKGCONFIG_INCLUDEDIR "${QUILL_INC_DIR}")
+    # that the package can be installed to another prefix with cmake --install --prefix.
+    # pkg-config reads a backslash as an escape, so the separators are slashes
+    string(REPLACE "\\" "/" quill_pkgconfig_inc_dir "${QUILL_INC_DIR}")
+    set(QUILL_PKGCONFIG_CFLAGS "-I\"\${includedir}\"")
+    if (IS_ABSOLUTE "${quill_pkgconfig_inc_dir}")
+        set(QUILL_PKGCONFIG_INCLUDEDIR "${quill_pkgconfig_inc_dir}")
     elseif (IS_ABSOLUTE "${QUILL_PKGCONFIG_DIR}")
         # Only the headers move with --prefix. Resolve their prefix when CMake installs the file.
-        set(QUILL_PKGCONFIG_INCLUDEDIR "\${CMAKE_INSTALL_PREFIX}/${QUILL_INC_DIR}")
+        set(QUILL_PKGCONFIG_INCLUDEDIR "\${CMAKE_INSTALL_PREFIX}/${quill_pkgconfig_inc_dir}")
     else ()
         file(RELATIVE_PATH quill_pkgconfig_to_include "${CMAKE_INSTALL_PREFIX}/${QUILL_PKGCONFIG_DIR}"
-                "${CMAKE_INSTALL_PREFIX}/${QUILL_INC_DIR}")
+                "${CMAKE_INSTALL_PREFIX}/${quill_pkgconfig_inc_dir}")
         set(QUILL_PKGCONFIG_INCLUDEDIR "\${pcfiledir}/${quill_pkgconfig_to_include}")
+
+        # pkgconf on Windows escapes the spaces of pcfiledir, and quotes would keep the escapes
+        if (WIN32 AND NOT quill_pkgconfig_to_include MATCHES " ")
+            set(QUILL_PKGCONFIG_CFLAGS "-I\${includedir}")
+        endif ()
     endif ()
 
     # Generate pkgconfig

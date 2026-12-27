@@ -25,6 +25,9 @@ Backend Options
 .. doxygenstruct:: BackendOptions
    :members:
 
+.. doxygenstruct:: MdcFormat
+   :members:
+
 Backend Class
 -------------
 
@@ -124,10 +127,10 @@ PatternFormatter Class
 .. doxygenclass:: PatternFormatter
    :members:
 
-PatternFormatterOptions Class
------------------------------
+Pattern Formatter Options
+-------------------------
 
-.. doxygenclass:: PatternFormatterOptions
+.. doxygenstruct:: PatternFormatterOptions
    :members:
 
 Sink Class

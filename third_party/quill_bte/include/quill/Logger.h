@@ -253,7 +253,7 @@ public:
       }
     }
 
-    detail::ThreadContext* const thread_context = detail::FrontendThreadState::thread_context;
+    detail::ThreadContext* const thread_context = detail::FrontendThreadState::thread_context[s_queue_type_index];
 
     if (QUILL_UNLIKELY(thread_context == nullptr))
     {
@@ -445,7 +445,7 @@ public:
       }
     }
 
-    detail::ThreadContext* const thread_context = detail::FrontendThreadState::thread_context;
+    detail::ThreadContext* const thread_context = detail::FrontendThreadState::thread_context[s_queue_type_index];
 
     if (QUILL_UNLIKELY(thread_context == nullptr))
     {
@@ -620,7 +620,7 @@ public:
           }
         }
 
-        detail::ThreadContext* const thread_context = detail::FrontendThreadState::thread_context;
+        detail::ThreadContext* const thread_context = detail::FrontendThreadState::thread_context[s_queue_type_index];
 
         if (QUILL_UNLIKELY(thread_context == nullptr))
         {
@@ -988,14 +988,14 @@ public:
     while (!_enqueue_flush_event(&macro_metadata, reinterpret_cast<uintptr_t>(backend_thread_flushed_ptr)))
     {
       // A thread that released its context at its exit cannot enqueue the request
-      if (QUILL_UNLIKELY(detail::FrontendThreadState::thread_context == nullptr))
+      if (QUILL_UNLIKELY(detail::FrontendThreadState::thread_context[s_queue_type_index] == nullptr))
       {
         return;
       }
 
       if constexpr (using_unbounded_queue)
       {
-        if (detail::FrontendThreadState::thread_context->last_event_larger_than_queue())
+        if (detail::FrontendThreadState::thread_context[s_queue_type_index]->last_event_larger_than_queue())
         {
           QUILL_THROW(QuillError{"Could not grow the queue to enqueue the flush request"});
         }
@@ -1043,8 +1043,8 @@ private:
         return false;
       }
 
-      if (QUILL_UNLIKELY(detail::FrontendThreadState::thread_context == nullptr ||
-                         detail::FrontendThreadState::thread_context->last_event_larger_than_queue()))
+      if (QUILL_UNLIKELY(detail::FrontendThreadState::thread_context[s_queue_type_index] == nullptr ||
+                         detail::FrontendThreadState::thread_context[s_queue_type_index]->last_event_larger_than_queue()))
       {
         return false;
       }
@@ -1158,12 +1158,12 @@ private:
    */
   QUILL_NODISCARD static detail::ThreadContext* _local_thread_context()
   {
-    if (QUILL_UNLIKELY(detail::FrontendThreadState::thread_context == nullptr) &&
+    if (QUILL_UNLIKELY(detail::FrontendThreadState::thread_context[s_queue_type_index] == nullptr) &&
         !detail::FrontendThreadState::released)
     {
-      detail::FrontendThreadState::thread_context = detail::get_local_thread_context<frontend_options_t>();
+      detail::FrontendThreadState::thread_context[s_queue_type_index] = detail::get_local_thread_context<frontend_options_t>();
     }
-    return detail::FrontendThreadState::thread_context;
+    return detail::FrontendThreadState::thread_context[s_queue_type_index];
   }
 
   /**
@@ -1661,14 +1661,17 @@ private:
                                           uint64_t decoder) const noexcept
   {
     uint64_t const metadata = reinterpret_cast<uintptr_t>(macro_metadata);
-    uint64_t const logger = reinterpret_cast<uintptr_t>(this);
+    uint64_t const logger_address = reinterpret_cast<uintptr_t>(this);
     std::memcpy(record + (3 * sizeof(uint64_t)), &decoder, sizeof(decoder));
 
     uint64_t const timestamp = _get_timestamp<RuntimeClockIsTsc>();
     std::memcpy(record, &timestamp, sizeof(timestamp));
     std::memcpy(record + sizeof(uint64_t), &metadata, sizeof(metadata));
-    std::memcpy(record + (2 * sizeof(uint64_t)), &logger, sizeof(logger));
+    std::memcpy(record + (2 * sizeof(uint64_t)), &logger_address, sizeof(logger_address));
   }
+
+private:
+  static constexpr size_t s_queue_type_index = static_cast<size_t>(frontend_options_t::queue_type);
 };
 
 using Logger = LoggerImpl<FrontendOptions>;

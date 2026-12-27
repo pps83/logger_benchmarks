@@ -47,7 +47,8 @@ void log_and_end(Logger* logger, size_t count, size_t* capacity)
   {
     LOG_INFO(logger, "ended thread line {}", i);
   }
-  detail::ThreadContext* thread_context = detail::FrontendThreadState::thread_context;
+  detail::ThreadContext* thread_context =
+    detail::FrontendThreadState::thread_context[static_cast<size_t>(FrontendOptions::queue_type)];
   *capacity = thread_context->get_spsc_queue_union().unbounded_spsc_queue.producer_capacity();
 }
 

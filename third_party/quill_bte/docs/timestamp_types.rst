@@ -18,10 +18,13 @@ copying the payload. Preemption between reading the clock and publishing can sti
 - :cpp:member:`BackendOptions::log_timestamp_ordering_grace_period` (default 5 µs) lets earlier timestamps
   arrive from other threads. If a queue head stays ahead of the wall-clock cutoff, one grace period of
   steady time from its first observation makes it eligible even after a backward clock adjustment.
-- The backend writes eligible records from other queues while waiting. If none are eligible, it waits the
-  shorter of the grace period and :cpp:member:`BackendOptions::sleep_duration`. A zero sleep polls immediately.
-- ``Backend::stop()`` drains without the grace period. User clocks returning ``TimestampType::EpochNanoseconds``
-  also bypass it.
+  In a single-event poll, it still waits if the earliest deferred queue head precedes it by at most
+  one grace period. A larger backward clock step can reorder closely timed records.
+- The backend writes older eligible records from other queues while waiting. When the grace period stops a batch,
+  it first tries a single event. If none are eligible and no MDC read needs to continue, it waits the shorter
+  of the grace period and :cpp:member:`BackendOptions::sleep_duration`. A zero sleep polls immediately.
+- Shutdown and signal-handler flushes drain without the grace period. User clocks returning
+  ``TimestampType::EpochNanoseconds`` also bypass it.
 
 Timestamps in one queue should normally be non-decreasing. :cpp:member:`BackendOptions::ensure_monotonic_output_timestamps`
 corrects sink-visible times for regular log, metric and binary records if a clock moves backward.
@@ -97,6 +100,8 @@ The option selects dispatch, and the argument supplies the instance and state.
 - ``TimestampType::EpochNanoseconds`` is the default for compatibility with existing clocks. Use it for
   simulations or a replay of recorded data. Marking replay data as wall time can trigger reordering
   diagnostics or advance its timestamps to other loggers' wall times under monotonic correction.
+  To keep records from two passes through a replay separate, pause the producers and let the
+  backend drain their queues before seeking backwards.
 
 .. literalinclude:: snippets/quill_docs_custom_wall_clock.cpp
    :language: cpp
@@ -112,8 +117,8 @@ even via another logger. Nested logging can overwrite the caller's encoded but u
 An exception can strand a deferred argument in it.
 
 With a concrete clock type, the instance must have that type or derive from it. A different type, a built-in
-source or a missing clock argument fails at compile time. Use consistent :doc:`frontend_options` across the
-application, shared libraries and typed signal handlers.
+source or a missing clock argument fails at compile time. Create, look up and use each logger with the same
+:doc:`frontend_options` type, also across shared libraries.
 
 The same factory expression works with virtual or direct dispatch.
 

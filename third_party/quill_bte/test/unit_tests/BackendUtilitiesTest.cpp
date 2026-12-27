@@ -122,7 +122,7 @@ TEST_CASE("version_macros_match_version_constants")
   static_assert(quill::VersionMajor == QUILL_VERSION_MAJOR);
 
   // The inline namespace is named after the major version
-  REQUIRE_EQ(&quill::v14::VersionMajor, &quill::VersionMajor);
+  REQUIRE_EQ(&quill::v15::VersionMajor, &quill::VersionMajor);
 }
 
 TEST_CASE("normalize_file_sink_path_preserves_special_paths")
@@ -297,7 +297,7 @@ TEST_CASE("set_thread_name_keeps_percent_characters")
 
 TEST_CASE("windows_thread_name_preserves_long_unicode_descriptions")
 {
-#if defined(_WIN32) && !defined(__CYGWIN__) && !defined(__MINGW32__) && !defined(QUILL_NO_THREAD_NAME_SUPPORT)
+#if defined(_WIN32) && !defined(__CYGWIN__) && !defined(QUILL_NO_THREAD_NAME_SUPPORT)
   HMODULE const kernel{::GetModuleHandleW(L"KernelBase.dll")};
   if (!kernel || !::GetProcAddress(kernel, "GetThreadDescription") ||
       !::GetProcAddress(kernel, "SetThreadDescription"))

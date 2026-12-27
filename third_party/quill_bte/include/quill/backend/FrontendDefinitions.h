@@ -8,11 +8,13 @@
 
 #include "quill/core/Attributes.h"
 #include "quill/core/Common.h"
+#include "quill/core/QuillError.h"
 #include "quill/core/ThreadContextManager.h"
 
 #ifndef QUILL_MODULE
   #include <atomic>
   #include <memory>
+  #include <optional>
 #endif
 
 /**
@@ -31,9 +33,9 @@ class ScopedThreadContext
 public:
   /***/
   explicit ScopedThreadContext(FrontendOptionsValues const& frontend_options)
-    : _thread_context(_create_thread_context(frontend_options))
+    : _thread_context(ThreadContextManager::instance().acquire_thread_context(frontend_options)),
+      _frontend_options(frontend_options)
   {
-    // One thread context per thread: get_scoped_thread_context_impl() owns the only thread_local.
     ThreadContextManager::instance().register_thread_context(_thread_context);
   }
 
@@ -45,15 +47,9 @@ public:
   ~ScopedThreadContext() noexcept
   {
     // Once invalid the context may be freed or pooled for another thread, so this one stops using it
-    FrontendThreadState::thread_context = nullptr;
+    FrontendThreadState::thread_context[static_cast<size_t>(_frontend_options.queue_type)] = nullptr;
     FrontendThreadState::released = true;
 
-    // This destructor will get called when the thread that created this wrapper stops
-    // we will only invalidate the thread context
-    // The backend thread will empty an invalidated ThreadContext and then remove it from
-    // the ThreadContextManager
-    // There is only exception for the thread who owns the ThreadContextManager the
-    // main thread. The thread context of the main thread can get deleted before getting invalidated
     // Count retirement before publishing invalidity: the backend may remove it immediately.
     // A quill::GlobalState may have destroyed the manager already; destroy_instance waits for us.
     ThreadContextManager::retiring_threads().fetch_add(1);
@@ -73,13 +69,10 @@ public:
     return _thread_context.get();
   }
 
-private:
-  /** @throws QuillError if `frontend_options` differ from the ones the application already uses */
-  static std::shared_ptr<ThreadContext> _create_thread_context(FrontendOptionsValues const& frontend_options)
+  /** @return the FrontendOptions values that the queue of this thread was created with */
+  QUILL_NODISCARD FrontendOptionsValues const& frontend_options() const noexcept
   {
-    check_frontend_options(frontend_options, true);
-
-    return ThreadContextManager::instance().acquire_thread_context(frontend_options);
+    return _frontend_options;
   }
 
 private:
@@ -88,40 +81,52 @@ private:
    * ThreadContextManager can be destructed last even after the logger singleton destruction
    * so we use shared_ptr */
   std::shared_ptr<ThreadContext> _thread_context;
+  FrontendOptionsValues _frontend_options; /**< The values the queue was created with */
 };
 
-/** Declared in quill/core/ThreadContextManager.h */
-QUILL_NODISCARD QUILL_EXPORT QUILL_ATTRIBUTE_USED
-#ifndef QUILL_MODULE
-  inline
-#endif
-  ThreadContext*
-  get_scoped_thread_context_impl(FrontendOptionsValues const& frontend_options)
-{
-  thread_local ScopedThreadContext scoped_thread_context{frontend_options};
+// Inline definitions let an executable and a startup-linked shared library share the local
+// statics. MSVC cannot link an exported inline function with a class-type thread_local.
 
-  return scoped_thread_context.get_thread_context();
+// GlobalState can end before the calling thread exits. Both paths release the same owner.
+QUILL_NODISCARD QUILL_MODULE_INLINE std::optional<ScopedThreadContext>& scoped_thread_context()
+{
+  thread_local std::optional<ScopedThreadContext> context;
+  return context;
 }
 
 /** Declared in quill/core/ThreadContextManager.h */
-QUILL_NODISCARD QUILL_EXPORT QUILL_ATTRIBUTE_USED
-#ifndef QUILL_MODULE
-  inline
-#endif
-  bool&
-  backend_thread_flag() noexcept
+QUILL_NODISCARD QUILL_EXPORT QUILL_ATTRIBUTE_USED QUILL_MODULE_INLINE ThreadContext* get_scoped_thread_context_impl(
+  FrontendOptionsValues const& frontend_options)
+{
+  auto& context = scoped_thread_context();
+  if (!context)
+  {
+    return context.emplace(frontend_options).get_thread_context();
+  }
+
+  // Every logger a thread uses writes to its one queue, created with the options of the first use,
+  // or sized by the thread itself
+  bool const same_frontend_options = context->frontend_options().can_share_queues_with(frontend_options);
+
+  if (QUILL_UNLIKELY(!same_frontend_options))
+  {
+    QUILL_THROW(
+      QuillError{"This thread already uses other FrontendOptions values. Each thread "
+                 "must use one FrontendOptions specialization."});
+  }
+
+  return context->get_thread_context();
+}
+
+/** Declared in quill/core/ThreadContextManager.h */
+QUILL_NODISCARD QUILL_EXPORT QUILL_ATTRIBUTE_USED QUILL_MODULE_INLINE bool& backend_thread_flag() noexcept
 {
   static QUILL_THREAD_LOCAL bool is_backend_thread{false};
   return is_backend_thread;
 }
 
 /** Declared in quill/core/ThreadContextManager.h */
-QUILL_NODISCARD QUILL_EXPORT QUILL_ATTRIBUTE_USED
-#ifndef QUILL_MODULE
-  inline
-#endif
-  std::atomic<bool>&
-  backend_running_flag() noexcept
+QUILL_NODISCARD QUILL_EXPORT QUILL_ATTRIBUTE_USED QUILL_MODULE_INLINE std::atomic<bool>& backend_running_flag() noexcept
 {
   static std::atomic<bool> is_backend_running{false};
   return is_backend_running;

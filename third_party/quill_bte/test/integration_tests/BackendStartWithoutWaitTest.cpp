@@ -13,7 +13,7 @@
 using namespace quill;
 
 /**
- * Backend::start returns before the backend thread runs; a stop that comes first must still end it
+ * Backend::start returns before the backend thread is initialized; a stop that comes first must still end it
  */
 TEST_CASE("stop_right_after_start")
 {

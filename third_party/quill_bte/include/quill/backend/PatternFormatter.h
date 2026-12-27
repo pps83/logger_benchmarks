@@ -92,6 +92,9 @@ public:
 
   /**
    * Formats a log record with this pattern. The record's log_statement is not used.
+   * A pattern with an attribute of the log statement, i.e. %(file_name), %(caller_function),
+   * %(line_number), %(full_path), %(source_location), %(short_source_location) or %(tags), needs
+   * the record's log_metadata.
    * @return the formatted statement, valid until the next call
    */
   QUILL_NODISCARD QUILL_ATTRIBUTE_HOT std::string_view format(LogRecord const& record)
@@ -122,10 +125,11 @@ public:
 
     std::string_view formatted_log_msg;
 
-    // Check if we need to handle multi-line formatting
-    if (_options.add_metadata_to_multi_line_logs && (!record.named_args || record.named_args->empty()))
+    // Repeat the metadata on every line, unless the pattern prints the named arguments, which would
+    // repeat them on every line too
+    if (_options.add_metadata_to_multi_line_logs &&
+        (!record.named_args || record.named_args->empty() || !_is_set_in_pattern[Attribute::NamedArgs]))
     {
-      // multi line metadata only supported when named_args are not used
       size_t start = 0;
 
       while (start < log_msg.size())
@@ -189,7 +193,7 @@ public:
    */
   QUILL_NODISCARD std::string_view format(uint64_t timestamp, std::string_view thread_id,
                                           std::string_view thread_name, std::string_view process_id,
-                                          std::string_view logger, std::string_view log_level_description,
+                                          std::string_view logger_name, std::string_view log_level_description,
                                           std::string_view log_level_short_code,
                                           MacroMetadata const& log_statement_metadata,
                                           std::vector<std::pair<std::string, std::string>> const* named_args,
@@ -201,7 +205,7 @@ public:
     record.thread_id = thread_id;
     record.thread_name = thread_name;
     record.process_id = process_id;
-    record.logger_name = logger;
+    record.logger_name = logger_name;
     record.log_level = log_statement_metadata.log_level();
     record.log_level_description = log_level_description;
     record.log_level_short_code = log_level_short_code;
@@ -757,7 +761,9 @@ private:
   /***/
   QUILL_ATTRIBUTE_HOT std::string_view _format(LogRecord const& record, std::string_view log_msg)
   {
-    MacroMetadata const& log_statement_metadata = *record.log_metadata;
+    // Only the attributes of the log statement read it, so a record built outside the backend
+    // without metadata can be formatted with a pattern that does not use them
+    MacroMetadata const* const log_statement_metadata = record.log_metadata;
     std::vector<std::pair<std::string, std::string>> const* named_args = record.named_args;
 
     // The sum of the sizes of the values, for the room that the statement takes
@@ -775,14 +781,14 @@ private:
 
     if (_is_set_in_pattern[Attribute::FileName])
     {
-      values_size += _set_arg_val<Attribute::FileName>(log_statement_metadata.file_name());
+      values_size += _set_arg_val<Attribute::FileName>(log_statement_metadata->file_name());
     }
 
     if (_is_set_in_pattern[Attribute::CallerFunction])
     {
       std::string_view const function_name = _options.process_function_name
-        ? _options.process_function_name(log_statement_metadata.caller_function())
-        : std::string_view{log_statement_metadata.caller_function()};
+        ? _options.process_function_name(log_statement_metadata->caller_function())
+        : std::string_view{log_statement_metadata->caller_function()};
 
       values_size += _set_arg_val<Attribute::CallerFunction>(function_name);
     }
@@ -799,7 +805,7 @@ private:
 
     if (_is_set_in_pattern[Attribute::LineNumber])
     {
-      values_size += _set_arg_val<Attribute::LineNumber>(log_statement_metadata.line());
+      values_size += _set_arg_val<Attribute::LineNumber>(log_statement_metadata->line());
     }
 
     if (_is_set_in_pattern[Attribute::Logger])
@@ -809,7 +815,7 @@ private:
 
     if (_is_set_in_pattern[Attribute::FullPath])
     {
-      values_size += _set_arg_val<Attribute::FullPath>(log_statement_metadata.full_path());
+      values_size += _set_arg_val<Attribute::FullPath>(log_statement_metadata->full_path());
     }
 
     if (_is_set_in_pattern[Attribute::ThreadId])
@@ -830,14 +836,14 @@ private:
     if (_is_set_in_pattern[Attribute::SourceLocation])
     {
       values_size += _set_arg_val<Attribute::SourceLocation>(_process_source_location_path(
-        log_statement_metadata.source_location(), _options.source_location_path_strip_prefix,
+        log_statement_metadata->source_location(), _options.source_location_path_strip_prefix,
         _options.source_location_remove_relative_paths));
     }
 
     if (_is_set_in_pattern[Attribute::ShortSourceLocation])
     {
       values_size +=
-        _set_arg_val<Attribute::ShortSourceLocation>(log_statement_metadata.short_source_location());
+        _set_arg_val<Attribute::ShortSourceLocation>(log_statement_metadata->short_source_location());
     }
 
     if (_is_set_in_pattern[Attribute::NamedArgs])
@@ -854,16 +860,16 @@ private:
     {
       std::string_view tags{};
 
-      if (log_statement_metadata.tags())
+      if (log_statement_metadata->tags())
       {
         if (_options.process_tags)
         {
-          _processed_tags = _options.process_tags(log_statement_metadata.tags());
+          _processed_tags = _options.process_tags(log_statement_metadata->tags());
           tags = _processed_tags;
         }
         else
         {
-          tags = log_statement_metadata.tags();
+          tags = log_statement_metadata->tags();
         }
       }
 

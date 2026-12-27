@@ -39,7 +39,8 @@ public:
 /***/
 size_t queue_capacity()
 {
-  detail::ThreadContext* thread_context = detail::FrontendThreadState::thread_context;
+  detail::ThreadContext* thread_context =
+    detail::FrontendThreadState::thread_context[static_cast<size_t>(FrontendOptions::queue_type)];
   return thread_context->get_spsc_queue_union().unbounded_spsc_queue.producer_capacity();
 }
 

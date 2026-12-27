@@ -76,6 +76,7 @@ public:
    * and error notifiers, must not call `flush_log()`, `Frontend::remove_logger_blocking()`, or
    * otherwise block waiting for the backend. Quill's signal handler cannot log or flush in
    * thread-migration mode.
+   * @throws QuillError if an option is invalid, and then keeps none of them
    */
   void init(BackendOptions options, bool allow_thread_migration = false)
   {
@@ -84,17 +85,9 @@ public:
     options.sleep_duration = std::chrono::nanoseconds{0};
     options.enable_yield_when_idle = false;
     options.spin_wait_duration = std::chrono::nanoseconds{0};
-    _backend_worker->_init(options);
+    detail::BackendWorker::validate_options(options);
+    _backend_worker->_init(options, allow_thread_migration);
     _allow_thread_migration = allow_thread_migration;
-
-    if (_allow_thread_migration)
-    {
-      // Migratable mode has no persistent backend-thread identity. This also ensures that the
-      // thread that called init() is treated as an ordinary producer after init() returns.
-      _backend_worker->_clear_backend_thread_flag();
-      _backend_worker->_worker_thread_id.store(0);
-    }
-
     _started = true;
   }
 
@@ -129,8 +122,8 @@ public:
   }
 
   /**
-   * Polls all thread-local SPSC queues and caches the log statements, processing and
-   * writing the log statement with the minimum timestamp to the corresponding output sinks.
+   * Runs one backend poll, scanning all thread-local queues for the earliest eligible event.
+   * A poll can write a batch or leave all records pending for a later poll.
    *
    * This function should be called periodically by the thread to process and dispatch log entries.
    * It assumes that the `init()` function has been called first to properly configure the backend worker.
@@ -173,8 +166,8 @@ public:
   }
 
   /**
-   * This function behaves like `poll()` but will stop polling if the specified timeout duration is reached before
-   * all queues are emptied. This can be useful when you want to limit the time spent processing log statements.
+   * Like `poll()`, but checks the timeout after each `poll_one()` call. A poll already in
+   * progress can run past the timeout. The next call resumes any unfinished work.
    */
   void poll(std::chrono::microseconds timeout)
   {
@@ -213,10 +206,8 @@ private:
   }
 
   /**
-   * The backend only runs its idle work on a poll that finds no cached transit events: flushing
-   * the sinks and running their periodic tasks, reporting dropped messages, resyncing the rdtsc
-   * clock, and reclaiming removed loggers and retired thread contexts. Returning as soon as the
-   * queues drain never reaches that path, so poll once more with everything already drained.
+   * Polls once more after the queues drain, for the idle work of a poll that writes nothing,
+   * e.g. flushing the sinks and running their periodic tasks.
    */
   void _poll_idle()
   {

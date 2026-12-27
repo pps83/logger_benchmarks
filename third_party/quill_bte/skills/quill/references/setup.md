@@ -8,8 +8,8 @@ thread library, and compiles a target below C++17 as C++17; a later standard is 
 | Quill comes from | CMake |
 |---|---|
 | a directory in the project (copy, submodule) | `add_subdirectory(quill)` |
-| FetchContent | `include(FetchContent)`, `FetchContent_Declare(quill GIT_REPOSITORY https://github.com/odygrd/quill.git GIT_TAG v14.1.0)`, `FetchContent_MakeAvailable(quill)` |
-| an installed package: vcpkg, Conan, Homebrew, conda-forge, `make install` | `find_package(quill 14 REQUIRED)`; without the version an older package can be found |
+| FetchContent | `include(FetchContent)`, `FetchContent_Declare(quill GIT_REPOSITORY https://github.com/odygrd/quill.git GIT_TAG v15.0.0)`, `FetchContent_MakeAvailable(quill)` |
+| an installed package: vcpkg, Conan, Homebrew, conda-forge, `make install` | `find_package(quill 15 REQUIRED)`; without the version an older package can be found |
 
 Then `target_link_libraries(app PRIVATE quill::quill)`. For Bazel targets that need `libatomic`,
 pass `--@quill//:link_libatomic`. CMake and Meson detect it automatically. [Installation guide](https://quillcpp.readthedocs.io/en/latest/installing.html).
@@ -20,8 +20,7 @@ On Windows:
   headers do not: a setup source that needs more of the Windows API includes `<windows.h>` first.
   Its `ERROR` macro does not clash with `LOG_ERROR` or `quill::LogLevel::Error`.
 - Non-ASCII text in `"..."` and `L"..."` literals needs MSVC's `/utf-8`: without it, MSVC reads a
-  source file without BOM in the ANSI code page and stores narrow literals in it. A global variable
-  named `logger` fails `/W4 /WX` with C4459 in `quill/Logger.h`: use a namespace.
+  source file without BOM in the ANSI code page and stores narrow literals in it.
 
 ## Project layout
 
@@ -85,7 +84,7 @@ options of the same name.
 | `QUILL_DISABLE_FUNCTION_NAME`, `QUILL_DISABLE_FILE_INFO` | no function names, no file names and line numbers in the binary |
 | `QUILL_DETAILED_FUNCTION_NAME` | `%(caller_function)` of the macros gets the full signature |
 | `QUILL_USE_SEQUENTIAL_THREAD_ID` | thread ids 1, 2, 3; one `.cpp` must contain `QUILL_DEFINE_SEQUENTIAL_THREAD_ID` from `quill/Utility.h` (the C++20 module has it) |
-| `QUILL_NO_THREAD_NAME_SUPPORT` | `%(thread_name)` prints `ThreadNameDisabled`, as it always does on MinGW and Android; for Windows before 10 1607 and Server 2016, where naming the backend thread prints a warning |
+| `QUILL_NO_THREAD_NAME_SUPPORT` | `%(thread_name)` prints `ThreadNameDisabled`, as it always does on Android and on Windows before 10 1607 and Server 2016 |
 
 ## C++20 module
 
@@ -94,7 +93,8 @@ Experimental: CMake 3.28+, a generator with module support (Ninja 1.11+, Visual 
 `quill::quill_module`, which an installed package lacks. In the source: `import quill;`, then
 `#include "quill/LogMacros.h"`, because a module cannot export macros (`quill/HelperMacros.h` is the
 only other header allowed after the import). With GCC put `#include <new>`, `<typeinfo>` and
-`<utility>` before the import. A program uses either the module or the headers, never both.
+`<utility>` before the import, with MSVC `#include <filesystem>` in a file that creates a rotating
+sink. A program uses either the module or the headers, never both.
 
 ## Shared libraries and DLLs
 
