@@ -34,6 +34,11 @@ struct [[maybe_unused]] LeakFinderScopedDisable
 };
 #endif
 
+#if HAVE_LEAKFINDER
+// Only debug.cpp installs this callback. Either it or SyncLog can be linked alone.
+inline constinit void (*writeExitLeakReport)(FILE*, const char*) = nullptr;
+#endif
+
 #if defined(__SANITIZE_ADDRESS__)
 #define HAVE_ASAN 1
 #elif defined(__has_feature)

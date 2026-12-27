@@ -31,6 +31,9 @@ public:
         return ptr;
     }
 
+    // Register a function in the same order without allocating a shared object for it.
+    static void onDestroy(int index, void (*callback)());
+
     // Runs the ordered teardown now (idempotent; main thread, after all singleton use); later LOG and LLOG are dropped
     static void destroyNow();
 

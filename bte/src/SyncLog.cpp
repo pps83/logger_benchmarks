@@ -1,5 +1,6 @@
 #include "SyncLog.h"
 #include "DestructionManager.h"
+#include "debug.h"
 #include "sysutil.h"
 #include "date.h"
 #include <errno.h>
@@ -137,7 +138,7 @@ static constinit thread_local bool tHoldsLogLock = false;
 static constinit thread_local bool tCrashFlushing = false;
 static constinit std::atomic<long long> gCrashWaitMs {kCrashWaitMs};
 
-// False only on a crash-flushing thread that waited a second
+// False only on a crash-flushing thread that waited a second, or the shorter time of a test
 static bool lockLog()
 {
     long long waitingSince = 0;
@@ -148,7 +149,7 @@ static bool lockLog()
             const long long now = timeTicks();
             if (waitingSince == 0)
                 waitingSince = now;
-            else if (ticksToMs(now - waitingSince) >= 1000)
+            else if (ticksToMs(now - waitingSince) >= std::min(1000LL, crashWaitMs()))
                 return false;
         }
         yieldThread();
@@ -188,7 +189,7 @@ long long crashWaitMs()
     return gCrashWaitMs.load(std::memory_order_relaxed);
 }
 
-// Under the log's lock; the lines still go to stdout and the debugger
+// Under the log lock or after the last writer has finished
 static void reportLogFileFailure(const char* what)
 {
     const int error = errno;
@@ -406,6 +407,9 @@ struct RunStart
 {
     char line[kLogPrefixSize + 4096];
     size_t size; // 0: none waits
+#if HAVE_LEAKFINDER
+    const char* timestamp; // the start line's first 23 characters
+#endif
     long long openedAt; // in microseconds since 1970
     uint32_t threadId;
     char threadName[kThreadNameWidth + 1];
@@ -437,6 +441,9 @@ static void writeRunStart(long long firstLineAt)
     const bool longBefore = gRunStart.openedAt - firstLineAt > kRunStartMaxEarlierMicro;
     const long long at = longBefore ? gRunStart.openedAt : firstLineAt;
     const size_t start = printLogPrefix(gRunStart.line, at, LogThreadText(gRunStart.threadId, gRunStart.threadName));
+#if HAVE_LEAKFINDER
+    gRunStart.timestamp = gRunStart.line + start;
+#endif
     fwrite(gRunStart.line + start, 1, gRunStart.size - start, gLogFile);
     gRunStart.size = 0;
 }
@@ -556,25 +563,33 @@ static void closeSyncLog()
     // Where the runtime skips thread_local destructors at exit, the closing thread's count is still pending
     writeSyncRepeats(false);
     lockLog();
-    if (gLogFile != nullptr && fclose(gLogFile) != 0)
-        reportLogFileFailure("cannot flush");
+    FILE* file = gLogFile;
     gLogFile = nullptr;
     gLogClosed = true;
     unlockLog();
+    if (file != nullptr)
+    {
+#if HAVE_LEAKFINDER
+        // No more writers. Resolve the stacks outside the log lock and only for a run that opened a file.
+        if (writeExitLeakReport && gRunStart.timestamp)
+        {
+            char heading[128];
+            snprintf(heading, sizeof(heading), "\n==== memory leaks, pid %u, log started %.23s ====\n",
+                     currentProcessId(), gRunStart.timestamp);
+            writeExitLeakReport(file, heading);
+            if (ferror(file))
+                reportLogFileFailure("cannot write leak report");
+        }
+#endif
+        if (fclose(file) != 0)
+            reportLogFileFailure("cannot flush");
+    }
     fflush(stdout);
     logTransition(LogTransition::SyncLogClosed);
 }
 
-struct SyncLogCloser
-{
-    ~SyncLogCloser()
-    {
-        closeSyncLog();
-    }
-};
-
-// Level 1, below the leak finder's 2, so its report can still be logged
-[[maybe_unused]] static const bool gSyncLogCloserRegistered = (DestructionManager::make_shared<SyncLogCloser>(1), true);
+// A shared owner for this callback would itself appear in the exit leak report.
+[[maybe_unused]] static const bool gSyncLogCloserRegistered = (DestructionManager::onDestroy(1, closeSyncLog), true);
 
 bool logdetail::syncLinesDropped()
 {

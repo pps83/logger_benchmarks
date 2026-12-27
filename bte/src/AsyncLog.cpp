@@ -44,6 +44,12 @@ static constinit size_t gQueueMaxCapacity = QueueOptions::unbounded_queue_max_ca
 using Frontend = quill::FrontendImpl<QueueOptions>;
 using Queue = quill::detail::UnboundedSPSCQueue;
 
+// The calling thread's context, kept where Quill's loggers of this queue type find it
+static quill::detail::ThreadContext*& threadContext()
+{
+    return quill::detail::FrontendThreadState::thread_context[static_cast<size_t>(QueueOptions::queue_type)];
+}
+
 static constexpr bool quillRoundsAsRingSize()
 {
     for (size_t size = 0; size <= 4 * logdetail::kRecordAlign; ++size)
@@ -345,7 +351,7 @@ static void NTAPI markThreadExiting(PVOID, DWORD reason, PVOID)
 static bool exitingWithoutQueue()
 {
 #ifdef _WIN32
-    return tThreadExiting && quill::detail::FrontendThreadState::thread_context == nullptr;
+    return tThreadExiting && threadContext() == nullptr;
 #else
     return false;
 #endif
@@ -458,7 +464,7 @@ FIRST_LOG_CODE static bool queueThreadRecord(const logdetail::Site& site, std::s
         at = writer.storage + (writer.position & writer.mask);
     else
     {
-        auto& queue = quill::detail::FrontendThreadState::thread_context->get_spsc_queue<QueueOptions::queue_type>();
+        auto& queue = threadContext()->get_spsc_queue<QueueOptions::queue_type>();
         handOver(queue);
         at = reinterpret_cast<unsigned char*>(queue.prepare_write(size));
         takeOver(queue);
@@ -586,7 +592,7 @@ static void endQueue()
     }
     if (tThreadQueue == nullptr)
         return;
-    if (quill::detail::ThreadContext* context = quill::detail::FrontendThreadState::thread_context)
+    if (quill::detail::ThreadContext* context = threadContext())
     {
         // Also before writeUnread: the context may be pooled for a new thread, which takes over Quill's producer state
         handOver(queueOf(context));
@@ -602,7 +608,7 @@ static void endQueue()
 // Under gQueuesLock, so a full queue keeps the name: waiting for room would hold the lock the logger's first read takes
 static void sendThreadEnd()
 {
-    if (quill::detail::FrontendThreadState::thread_context == nullptr || tThreadQueue == nullptr ||
+    if (threadContext() == nullptr || tThreadQueue == nullptr ||
         !gLoggerStarted.load(std::memory_order_relaxed) || gLoggerEnded.load(std::memory_order_relaxed))
     {
         return;
@@ -633,8 +639,6 @@ static void detachThread()
 // Made by the thread's first call, with the queue's sizes as set then
 FIRST_LOG_CODE INLINE_ALL_CALLS static quill::detail::ThreadContext* localThreadContext()
 {
-    // For the logger, made later on the logger thread: a queue made first would claim its own sizes as the options
-    INLINE_CALLS quill::detail::check_frontend_options(quill::detail::FrontendOptionsValues::of<QueueOptions>());
     quill::detail::FrontendOptionsValues options = quill::detail::FrontendOptionsValues::of<QueueOptions>();
     options.initial_queue_capacity = gQueueCapacity;
     options.unbounded_queue_max_capacity = gQueueMaxCapacity;
@@ -651,7 +655,7 @@ FIRST_LOG_CODE static quill::detail::ThreadContext* attachThread()
     // A count of the thread's synchronous LLOGs goes before its first queued line
     writeSyncRepeats(true);
     quill::detail::ThreadContext* context = localThreadContext();
-    quill::detail::FrontendThreadState::thread_context = context;
+    threadContext() = context;
     thread_local ThreadExit threadExit;
     static_cast<void>(threadExit);
     ThreadQueue* thread = new ThreadQueue {{}, gThreadQueues, currentThreadId(), {}};
@@ -677,7 +681,7 @@ static bool writeOwnQueuedLines();
 
 static void sendRenamedThreadName(const char* name)
 {
-    if (quill::detail::FrontendThreadState::thread_context == nullptr || tQueueEnded)
+    if (threadContext() == nullptr || tQueueEnded)
         return;
     // The part of the name a line shows
     const std::string_view shown(name, strnlen(name, kThreadNameWidth));
@@ -947,7 +951,7 @@ static bool writeOwnQueuedLines()
     }
     if (gLoggerReading.load(std::memory_order_relaxed))
         return false;
-    quill::detail::ThreadContext* context = quill::detail::FrontendThreadState::thread_context;
+    quill::detail::ThreadContext* context = threadContext();
     // A context and no ended queue mean the thread's queue is listed
     if (context != nullptr && !tQueueEnded)
     {
@@ -1296,7 +1300,7 @@ FIRST_LOG_CODE static std::byte* prepareWrite(size_t size)
             endQueue();
         return nullptr;
     }
-    quill::detail::ThreadContext* context = quill::detail::FrontendThreadState::thread_context;
+    quill::detail::ThreadContext* context = threadContext();
     const bool firstRecord = context == nullptr;
     if (firstRecord)
         context = attachThread();
@@ -1365,7 +1369,7 @@ FIRST_LOG_CODE unsigned char* logdetail::reserve(size_t size)
         startAsyncLog();
     if (quill::detail::FrontendThreadState::released)
         return nullptr;
-    if (quill::detail::FrontendThreadState::thread_context == nullptr)
+    if (threadContext() == nullptr)
         makeThreadContext();
     std::byte* at = prepareWrite(size);
     while (at == nullptr && !tQueueEnded && !gLoggerEnded.load(std::memory_order_acquire))

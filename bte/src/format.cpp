@@ -72,7 +72,7 @@ void fmtStrAppendV(std::string& ret, const char *fmt, va_list argPtr)
         }
         x = (size_t)x0;
     }
-    if (x > 0 && x <= ret.size() - sz0)
+    if (x <= ret.size() - sz0)
         ret.resize(sz0 + x);
 #undef NEW_CAP
 #else

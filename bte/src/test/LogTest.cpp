@@ -7,6 +7,7 @@
 #include "AsyncLog.h"
 #include "SyncLog.h"
 #include "DestructionManager.h"
+#include "debug.h"
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -545,11 +546,13 @@ TEST_F(LogTest, RepeatCountHasTheLastRepeatsTime)
 {
     EXPECT_EXIT(
     {
+        // One statement: a build can keep equal texts at different addresses, and those are different lines
+        const auto repeat = [] { LOG("timed repeat"); };
         setRepeatCountDelays(60 * 1000, 60 * 1000);
-        LOG("timed repeat");
-        LOG("timed repeat");
+        repeat();
+        repeat();
         const long long before = ticksToMs(timeTicks());
-        LOG("timed repeat");
+        repeat();
         const long long after = ticksToMs(timeTicks());
         passAFewMs();
         LOG("between %lld and %lld ms", before, after);
@@ -594,11 +597,12 @@ TEST_F(LogTest, SyncRepeatCountHasTheLastRepeatsTime)
 {
     EXPECT_EXIT(
     {
+        const auto repeat = [] { LLOG("timed repeat"); };
         setRepeatCountDelays(60 * 1000, 60 * 1000);
-        LLOG("timed repeat");
-        LLOG("timed repeat");
+        repeat();
+        repeat();
         const long long before = ticksToMs(timeTicks());
-        LLOG("timed repeat");
+        repeat();
         const long long after = ticksToMs(timeTicks());
         passAFewMs();
         LLOG("between %lld and %lld ms", before, after);
@@ -981,6 +985,8 @@ TEST_F(LogTest, FirstLogThenExit)
     },
     testing::ExitedWithCode(0), "");
     EXPECT_EQ(count(logged(), "first log, then exit"), 1u);
+    // What a library allocates before main and never frees makes the end of every Debug program slow
+    EXPECT_EQ(count(logged(), "==== memory leaks,"), 0u);
 }
 
 TEST_F(LogTest, FirstLogThenAbort)
@@ -1158,7 +1164,8 @@ TEST_F(LogTest, FaultingFormatterCrashesAfterTheLinesBeforeIt)
     EXPECT_EQ(count(text, "side "), 0u);
 }
 
-#if defined(_MSC_VER) && defined(_DEBUG)
+// AddressSanitizer replaces the debug heap, whose hook these tests need
+#if defined(_MSC_VER) && defined(_DEBUG) && !HAVE_ASAN
 // The exit code a child takes at the first allocation a crash flush makes, before anything else can run
 constexpr int kAllocatedInCrash = 77;
 static _CRT_ALLOC_HOOK gPreviousAllocHook = nullptr;
@@ -1300,6 +1307,7 @@ TEST_F(LogTest, LogAfterTheLogClosedIsDropped)
     EXPECT_EXIT(
     {
         LOG("before the log closes");
+        DebugTools::leakfinder_clear(); // what gtest still holds at this early end takes seconds to report
         DestructionManager::destroyNow();
         LOG("after the log closed");
         LLOG("llog after the log closed");
@@ -1323,6 +1331,7 @@ TEST_F(LogTest, TheLoggersEndKeepsATerminateHandlerSetAfterItsStart)
     {
         LOG("starts the logger");
         std::set_terminate(programsTerminateHandler);
+        DebugTools::leakfinder_clear(); // what gtest still holds at this early end takes seconds to report
         DestructionManager::destroyNow();
         fprintf(stderr, "[handler kept %d]", std::get_terminate() == programsTerminateHandler);
         exit(0);
@@ -1688,6 +1697,7 @@ TEST_F(LogTest, CrashWhileStdoutIsBlockedGoesOn)
     testing::ExitedWithCode(1), "earlier handler ran");
 }
 
+#if !defined(_WIN32) || !HAVE_ASAN // on Windows AddressSanitizer ends the program at a fault itself
 #ifdef _WIN32
 static LONG WINAPI earlierFilter(EXCEPTION_POINTERS*)
 {
@@ -1731,6 +1741,7 @@ TEST_F(LogTest, FaultGoesOnToTheEarlierHandler)
     "earlier handler ran");
     EXPECT_EQ(count(logged(), "line before the fault"), 1u);
 }
+#endif
 
 static void earlierTerminate()
 {
@@ -2393,7 +2404,7 @@ TEST_F(LogTest, LoggerThreadFaultsInTheRestOfAThreadsQueue)
 }
 #endif
 
-#if defined(_MSC_VER) && defined(_DEBUG)
+#if defined(_MSC_VER) && defined(_DEBUG) && !HAVE_ASAN
 // The C runtime's own allocations fail, among them the one _beginthreadex makes, so no thread can be made
 static int failCrtAllocation(int allocType, void*, size_t, int blockType, long, const unsigned char*, int)
 {
@@ -2700,6 +2711,83 @@ TEST_F(LogTest, LargeLogFileAnotherProcessHoldsStays)
     remove(fallback.string().c_str());
     EXPECT_EQ(count(content, "run beside the held file\n"), 1u);
 }
+
+#if HAVE_LEAKFINDER && !HAVE_ASAN
+// Give the allocation its own frame in the report, even when the test is built with inlining.
+__declspec(noinline) static char* allocateExitProbe()
+{
+    return new char[137];
+}
+
+TEST_F(LogTest, OnlyTheRunWithALeakAppendsItsReport)
+{
+    EXPECT_EXIT(
+    {
+        LOG("first run");
+        // One worker logs on both sides of the async shutdown. Another starts only after it.
+        DestructionManager::make_shared<LoggingThread>(5);
+        DestructionManager::make_shared<LogsFromNewThreadAtExit>(4);
+        LOG();
+        DebugTools::leakfinder_enable(true, true);
+        DebugTools::leakfinder_clear();
+        DebugTools::leakfinder_track_allocations(true);
+        char* held = allocateExitProbe();
+        delete[] new char[101];
+        DestructionManager::destroyNow();
+        LOG("after file close");
+        std::thread([] { LLOG("worker after file close"); }).join();
+        delete[] held;
+        DestructionManager::destroyNow();
+        exit(0);
+    },
+    testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(
+    {
+        LLOG("second run");
+        DebugTools::leakfinder_enable(true, true);
+        DebugTools::leakfinder_clear();
+        DebugTools::leakfinder_track_allocations(true);
+        delete[] new char[101];
+        exit(0);
+    },
+    testing::ExitedWithCode(0), "");
+    const std::string both = logged();
+    const std::string_view marker = "==== log start, pid ";
+    const size_t start = both.find(marker);
+    ASSERT_NE(start, std::string::npos);
+    const size_t pid = start + marker.size();
+    const std::string heading = "==== memory leaks, pid " + both.substr(pid, both.find(':', pid) - pid)
+                              + ", log started " + both.substr(0, 23) + " ====";
+    ASSERT_NE(both.find(heading), std::string::npos);
+    EXPECT_TRUE(linesInOrder(both, {"first run", "thread line before the logger ends",
+                                   "thread line after the logger ended", "new thread after the logger ended",
+                                   "exiting thread after the logger ended"}));
+    EXPECT_LT(both.find("exiting thread after the logger ended\n"), both.find(heading));
+    EXPECT_LT(both.find(heading), both.find(marker, pid));
+    EXPECT_EQ(count(both, "after file close"), 0u);
+    EXPECT_EQ(count(both, "CRT-Leaks: 1 outstanding, 137 bytes"), 1u);
+    EXPECT_EQ(count(both, "Symbol-SearchPath:"), 0u);
+    EXPECT_EQ(count(both, "fileVersion:"), 0u);
+    EXPECT_EQ(count(both, "(tracked)"), 0u);
+    EXPECT_EQ(count(both, "==== memory leaks,"), 1u);
+    EXPECT_TRUE(both.ends_with("second run\n"));
+}
+
+TEST_F(LogTest, ALeakDoesNotOpenALogFile)
+{
+    EXPECT_EXIT(
+    {
+        DebugTools::leakfinder_enable(true, true);
+        DebugTools::leakfinder_clear();
+        char* held = new char[137];
+        DestructionManager::destroyNow();
+        delete[] held;
+        exit(0);
+    },
+    testing::ExitedWithCode(0), "");
+    EXPECT_FALSE(std::filesystem::exists(logFile));
+}
+#endif
 
 TEST_F(LogTest, EachRunIsAppendedAfterItsStartLine)
 {
@@ -3183,17 +3271,19 @@ TEST_F(LogLinesTest, RepeatsAreCounted)
 // Each LOG() waits until the logger thread has read and written the line before it
 static void repeatALineTheLoggerThreadRead()
 {
-    LOG("read repeat");
+    const auto read = [] { LOG("read repeat"); };
+    const auto split = [] { LOG("split repeat"); };
+    read();
     LOG();
-    LOG("read repeat");
-    LOG("read repeat");
+    read();
+    read();
     LOG("after the read repeats");
-    LOG("split repeat");
+    split();
     LOG();
-    LOG("split repeat");
+    split();
     LOG();
-    LOG("split repeat");
-    LOG("split repeat");
+    split();
+    split();
     LOG();
 }
 
@@ -3535,8 +3625,9 @@ static void repeatUntilTold()
     }
 }
 
-TEST_F(LogLinesTest, LoggerThreadWritesARunningCountEachSecond)
+TEST_F(LogLinesTest, LoggerThreadWritesARunningCount)
 {
+    setRepeatCountDelays(kRepeatCountQuietMs, 100);
     gStep.store(0);
     std::thread thread(repeatUntilTold);
     const auto until = std::chrono::steady_clock::now() + kLoggerThreadWait;
@@ -3551,6 +3642,7 @@ TEST_F(LogLinesTest, LoggerThreadWritesARunningCountEachSecond)
     EXPECT_TRUE(written);
     gStep.store(2);
     thread.join();
+    setRepeatCountDelays(kRepeatCountQuietMs, kRepeatCountMaxMs);
 }
 
 static void repeatAcrossRename()
@@ -3812,6 +3904,17 @@ static std::string fmtFormat(FmtString<Args...> format, const Args&... args)
 {
     fmtForward<&fmtFormatSink>(0, format, args...);
     return gFmtFormatted;
+}
+
+TEST(FmtArgs, EmptyOutputPreservesTheOriginalLength)
+{
+    EXPECT_TRUE(fmtStr("%s", "").empty());
+    std::string text = "SPY";
+    fmtStrAppend(text, "%s", "");
+    EXPECT_EQ(text, "SPY");
+    text.reserve(512);
+    fmtStrAppend(text, "%.*s", 0, "ignored");
+    EXPECT_EQ(text, "SPY");
 }
 
 TEST(FmtArgs, FormatNow)

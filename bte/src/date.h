@@ -40,6 +40,9 @@ int dayOfWeek(int date);
 // check if date was a holiday, e.g. market was closed. https://www.nyse.com/markets/hours-calendars (date must be from 20031001)
 bool isDayOff(int date);
 
+// The last year whose holidays isDayOff knows. NYSE announces them three years ahead, each December.
+int lastHolidayYear();
+
 // Check if a date is tradable, e.g. was a regular week day. It might still be a holiday, e.g. isDayOff(date) might be true
 inline bool isTradableDate(int date)
 {

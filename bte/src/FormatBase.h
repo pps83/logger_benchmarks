@@ -148,7 +148,7 @@ inline constexpr bool kLogRepeatCheck = false;
 inline constexpr bool kLogRepeatCheck = true;
 #endif
 
-// A line's level where a library reports through log callbacks (IbClient, IBC-native); vLOG writes it as "[WARN] "
+// A line's level where a library reports through log callbacks (IbClient, IBC); vLOG writes it as "[WARN] "
 enum class LogLevel : uint8_t { Debug, Info, Warn, Error, Ibc };
 
 constexpr const char* logLevelName(LogLevel level)
