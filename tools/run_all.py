@@ -7,6 +7,8 @@ pass, for tools/generate_tables.py.
   no library always runs first or right after another library's large log file.
 - Dirty pages are written back (os.sync) between binaries, so one benchmark's log file is not
   written to disk during the next benchmark.
+- On Windows, every results file says if the computer ran on battery or was in Modern Standby during the benchmark:
+  Windows then slows every program down, several times in some cases, and the numbers do not count.
 - Every results file starts with the system configuration and ends with a delivery check: the
   lines of each text log the benchmark wrote, against the lines it should have written. The log
   files are deleted afterwards.
@@ -15,12 +17,14 @@ pass, for tools/generate_tables.py.
 from __future__ import annotations
 
 import argparse
+import ctypes
 import os
 import platform
 import random
 import re
 import subprocess
 import time
+from datetime import datetime
 from pathlib import Path
 
 
@@ -111,6 +115,35 @@ def system_fingerprint() -> str:
     lines.append(f"cpuidle cpu1: {' '.join(idle_states) or 'unavailable'}")
 
     return "\n".join(lines)
+
+
+class SystemPowerStatus(ctypes.Structure):
+    """SYSTEM_POWER_STATUS of GetSystemPowerStatus()"""
+
+    _fields_ = [(name, ctypes.c_ubyte) for name in ("ac_line", "battery_flag", "battery_percent", "saver")] + [
+        ("life_time", ctypes.c_uint32), ("full_life_time", ctypes.c_uint32)]
+
+
+def windows_power_report(started: float) -> list[str]:
+    """
+    The power supply now, and if the computer was in Modern Standby at any time since started. Windows enters it when
+    the screen goes off (event 506 of Kernel-Power) and leaves it when the screen comes on (507).
+    """
+    status = SystemPowerStatus()
+    ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(status))
+    supply = {0: "battery FAIL", 1: "plugged in OK"}.get(status.ac_line, "unknown")
+    report = [f"power: {status.battery_percent}% charged, {supply}"]
+
+    query = "*[System[Provider[@Name='Microsoft-Windows-Kernel-Power'] and (EventID=506 or EventID=507)]]"
+    events = subprocess.run(["wevtutil", "qe", "System", f"/q:{query}", "/c:50", "/rd:true", "/f:xml"],
+                            capture_output=True, text=True).stdout
+    changes = [(int(event), datetime.fromisoformat(at[:19] + "+00:00").timestamp())
+               for event, at in re.findall(r"<EventID>(\d+)</EventID>.*?SystemTime='([^']+)'", events, re.S)]
+    # Newest first: the first change before the start tells the state at the start
+    before = next((event for event, at in changes if at < started), 507)
+    in_standby = before == 506 or any(event == 506 and at >= started for event, at in changes)
+    report.append(f"standby: {'yes FAIL' if in_standby else 'no OK'}")
+    return report
 
 
 def tracked_files(run_dir: Path) -> set[str]:
@@ -241,6 +274,8 @@ def main() -> int:
             after = run_dir_files(run_dir)
             written = [path for path, mtime in after.items() if path not in before or mtime > before[path]]
             report = delivery_check(result.stdout, written)
+            if IS_WINDOWS:
+                report += windows_power_report(start)
 
             with output_path.open("w", encoding="utf-8") as output:
                 output.write(f"bench: {bench}\n")
