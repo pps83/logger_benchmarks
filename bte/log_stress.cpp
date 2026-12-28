@@ -63,6 +63,14 @@ struct std::formatter<LineNumber> : std::formatter<int>
     }
 };
 
+#if defined(_WIN32) && HAVE_ASAN
+// On Windows ASan reports a fault and ends the process before the log's crash handler sees it
+extern "C" const char* __asan_default_options()
+{
+    return "handle_segv=0";
+}
+#endif
+
 namespace
 {
 
