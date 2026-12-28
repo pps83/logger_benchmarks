@@ -22,6 +22,7 @@
 #include <filesystem>
 #include <format>
 #include <iterator>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -684,8 +685,8 @@ void atPoint(Point point)
         waitForTheCrash();
 }
 
-// SyncLogLocking, POSIX's alone, is no scenario's point
-Point pointOf(LogTransition transition)
+// None for the transitions at which no scenario acts
+std::optional<Point> pointOf(LogTransition transition)
 {
     switch (transition)
     {
@@ -709,16 +710,18 @@ Point pointOf(LogTransition transition)
         return Point::SyncLogClose;
     case LogTransition::SyncLogClosed:
         return Point::SyncLogClosed;
+    case LogTransition::AsyncStartWait:
+    case LogTransition::AsyncQueueEnd:
     case LogTransition::SyncLogLocking:
         break;
     }
-    return Point::Main;
+    return std::nullopt;
 }
 
 void onTransition(LogTransition transition)
 {
-    if (transition != LogTransition::SyncLogLocking)
-        atPoint(pointOf(transition));
+    if (const std::optional<Point> point = pointOf(transition))
+        atPoint(*point);
 }
 
 // Anything on stderr fails the run
