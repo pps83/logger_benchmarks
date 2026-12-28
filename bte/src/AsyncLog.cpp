@@ -898,14 +898,15 @@ static bool waitForFirstRead()
     return true;
 }
 
-// The logger thread writes every pending count once its line is written, as its idle check does; a second at most
+// The logger thread writes every pending count once its line is written, as its idle check does; a second at most, or
+// the shorter time of a test
 static void waitForPendingCounts()
 {
     if (quill::Backend::get_thread_id() == currentThreadId())
         return;
     const uint64_t wanted = gCountsWanted.fetch_add(1, std::memory_order_acq_rel) + 1;
     quill::Backend::notify();
-    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::min(1000LL, crashWaitMs()));
     while (gCountsWritten.load(std::memory_order_acquire) < wanted && std::chrono::steady_clock::now() < until)
         std::this_thread::yield();
 }

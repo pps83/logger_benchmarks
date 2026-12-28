@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <format>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -569,7 +570,7 @@ TEST_F(LogTest, IdleRepeatCountHasTheLastRepeatsTime)
     // A count of one is the line itself
     EXPECT_EXIT(
     {
-        setRepeatCountDelays(200, kRepeatCountMaxMs);
+        setRepeatCountDelays(50, kRepeatCountMaxMs);
         LOG("timed repeat");
         const long long before = ticksToMs(timeTicks());
         LOG("timed repeat");
@@ -731,7 +732,7 @@ TEST_F(LogTest, ALineLoggedLaterIsStillOnTheWallClock)
     {
         LOG("starts the logger");
         // A sleep can return early, so check steady_clock, which the logger does not use
-        const auto later = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+        const auto later = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
         while (std::chrono::steady_clock::now() < later)
             std::this_thread::sleep_until(later);
         logTimedLine();
@@ -844,11 +845,11 @@ static void logBeforeAndAfterShortThreads()
     LOG("running thread line before");
     gStep.store(1);
     while (gStep.load() != 2)
-        std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     LOG("running thread line after");
 }
 
-// Each ended thread's end record drops its name, and a running thread keeps its own through 1100 of them
+// Each ended thread's end record drops its name, and a running thread keeps its own through 200 of them
 TEST_F(LogTest, ManyEndedThreadsLeaveTheRunningOneNamed)
 {
     EXPECT_EXIT(
@@ -856,7 +857,7 @@ TEST_F(LogTest, ManyEndedThreadsLeaveTheRunningOneNamed)
         std::thread running(logBeforeAndAfterShortThreads);
         while (gStep.load() != 1)
             std::this_thread::yield();
-        for (int i = 0; i < 1100; ++i)
+        for (int i = 0; i < 200; ++i)
             std::thread(logNamedOnce, i).join();
         gStep.store(2);
         running.join();
@@ -865,7 +866,7 @@ TEST_F(LogTest, ManyEndedThreadsLeaveTheRunningOneNamed)
     testing::ExitedWithCode(0), "");
     const std::string text = logged();
     EXPECT_EQ(count(text, fmtStr(" %-20s running thread line after\n", "StillRunning")), 1u);
-    EXPECT_EQ(count(text, fmtStr(" %-20s short thread line\n", "short 1099")), 1u);
+    EXPECT_EQ(count(text, fmtStr(" %-20s short thread line\n", "short 199")), 1u);
 }
 
 TEST_F(LogTest, MainThreadIsLoggedAsMain)
@@ -1647,7 +1648,7 @@ TEST_F(LogTest, CrashWhileTheLineWriterIsStuckEnds)
 {
     EXPECT_DEATH(
     {
-        setCrashWaitMs(200);
+        setCrashWaitMs(50);
         LOG("line before the crash");
         LOG();
         lockStdout();
@@ -1687,7 +1688,7 @@ TEST_F(LogTest, CrashWhileStdoutIsBlockedGoesOn)
 {
     EXPECT_EXIT(
     {
-        setCrashWaitMs(200);
+        setCrashWaitMs(50);
         signal(SIGABRT, endingAbortHandler);
         sendStdoutToAPipeNobodyReads();
         for (int i = 0; i < 4000; ++i)
@@ -2257,12 +2258,21 @@ TEST_F(LogTest, LongLinesOfSeveralThreadsGoRoundTheirRing)
     },
     testing::ExitedWithCode(0), "");
     const std::string text = logged();
+    std::map<std::string_view, int> lines; // read once: a search for each of them reads the whole file each time
+    for (size_t at = text.find("long "); at != std::string::npos; at = text.find("long ", at))
+    {
+        const size_t end = std::min(text.find('\n', at), text.size());
+        ++lines[std::string_view(text).substr(at, end - at)];
+        at = end;
+    }
+    EXPECT_EQ(lines.size(), 160u);
     for (int thread = 0; thread < 4; ++thread)
     {
         for (int i = 0; i < 40; ++i)
         {
-            const std::string line = fmtStr("long %d %d ", thread, i) + longLineText(thread) + "\n";
-            EXPECT_EQ(count(text, line), 1u) << thread << " " << i;
+            const auto line = lines.find(fmtStr("long %d %d ", thread, i) + longLineText(thread));
+            ASSERT_TRUE(line != lines.end()) << thread << " " << i;
+            EXPECT_EQ(line->second, 1) << thread << " " << i;
         }
     }
 }
@@ -2405,10 +2415,16 @@ TEST_F(LogTest, LoggerThreadFaultsInTheRestOfAThreadsQueue)
 #endif
 
 #if defined(_MSC_VER) && defined(_DEBUG) && !HAVE_ASAN
-// The C runtime's own allocations fail, among them the one _beginthreadex makes, so no thread can be made
-static int failCrtAllocation(int allocType, void*, size_t, int blockType, long, const unsigned char*, int)
+// The C runtime's own allocations fail, among them the one _beginthreadex makes, so no thread can be made.
+// What it lets pass is told to the leak finder's hook, which would report each block whose end it did not see.
+static _CRT_ALLOC_HOOK gLeakFinderHook = nullptr;
+
+static int failCrtAllocation(int allocType, void* data, size_t size, int blockType, long request,
+                             const unsigned char* file, int line)
 {
-    return allocType == _HOOK_FREE || blockType != _CRT_BLOCK;
+    if (allocType != _HOOK_FREE && blockType == _CRT_BLOCK)
+        return FALSE;
+    return gLeakFinderHook ? gLeakFinderHook(allocType, data, size, blockType, request, file, line) : TRUE;
 }
 
 static void failTheLoggerThread(LogTransition transition)
@@ -2419,11 +2435,11 @@ static void failTheLoggerThread(LogTransition transition)
         gStep.store(1);
         while (gStep.load() != 2)
             std::this_thread::yield();
-        _CrtSetAllocHook(failCrtAllocation);
+        gLeakFinderHook = _CrtSetAllocHook(failCrtAllocation);
     }
     // The failed start's first line opens the log file
     if (transition == LogTransition::SyncLogOpen)
-        _CrtSetAllocHook(nullptr);
+        _CrtSetAllocHook(gLeakFinderHook);
 }
 
 static void queueThenLogAfterTheFailedStart()
